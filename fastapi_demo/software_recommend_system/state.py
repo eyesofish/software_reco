@@ -78,7 +78,9 @@ class AgentState(BaseModel):
     refinement_count: int = 0
     clarification_count: int = 0
     pending_input: dict[str, Any] | None = None
+    wait_id: str | None = None
     execution_cancelled: bool = False
+    cancelled_wait_id: str | None = None
     active_elapsed_ms: int = 0
     uncovered_subqueries: list[str] = Field(default_factory=list)
     subquery_ids: dict[str, str] = Field(default_factory=dict)

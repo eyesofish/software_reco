@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
+import sqlite3
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,14 +19,24 @@ from starlette.background import BackgroundTask
 
 from app.core.config import settings
 from software_recommend_system.intent_routing import ChoiceDecision, RoutingResolution, RoutingSnapshot, resolve_routing
+from software_recommend_system.logging_utils import log_exception
 
 from .auth import require_api_key
-from .models import CancelWaitingRequest, ClarificationRequest, RecommendationRequest, RecommendationResponse
+from .models import (
+    CancelConflictResponse,
+    CancelUnavailableResponse,
+    CancelWaitingReceipt,
+    CancelWaitingRequest,
+    ClarificationRequest,
+    RecommendationRequest,
+    RecommendationResponse,
+)
 from .session_store import _append_session_message_once, peek_session_state
 from .stream_utils import _sse
 
 router = APIRouter(dependencies=[Depends(require_api_key)])
 _RESUME_LOCKS: dict[str, asyncio.Lock] = {}
+logger = logging.getLogger(__name__)
 
 
 def _graph() -> Any:
@@ -130,7 +142,11 @@ async def preflight(request: RecommendationRequest) -> RecommendationResponse | 
             raise HTTPException(409, "This session is waiting for task clarification")
         if values.get("execution_cancelled") and short_confirmation:
             raise HTTPException(409, "Task has been cancelled")
-        if _interrupt_type(snapshot_state) == "human_confirmation" and not short_confirmation:
+        if (
+            not values.get("execution_cancelled")
+            and not short_confirmation
+            and _interrupt_type(snapshot_state) == "human_confirmation"
+        ):
             raise HTTPException(409, "This session is waiting for confirmation; confirm or cancel it first")
     # A checkpoint resume is a structured operation, so it never needs intent classification.
     if short_confirmation:
@@ -246,17 +262,22 @@ def release_resume(lock: asyncio.Lock | ResumeLease) -> None:
         lock.release()
 
 
+async def _acquire_session(session_id: str, *, cancelling: bool = False) -> ResumeLease:
+    lock = _RESUME_LOCKS.setdefault(session_id, asyncio.Lock())
+    if lock.locked():
+        raise HTTPException(409, {"code": "busy"} if cancelling else "Task is already resuming")
+    await lock.acquire()
+    return ResumeLease(lock)
+
+
 async def reserve_resume(
     session_id: str,
     *,
-    kind: str,
+    kind: Literal["input", "confirmation"],
     clarification_id: str | None = None,
 ) -> tuple[dict[str, Any], ResumeLease]:
     """Reserve before response headers so stale/concurrent requests receive HTTP 409."""
-    lock = _RESUME_LOCKS.setdefault(session_id, asyncio.Lock())
-    if lock.locked():
-        raise HTTPException(409, "Task is already resuming")
-    await lock.acquire()
+    lock = await _acquire_session(session_id)
     try:
         snapshot = await asyncio.to_thread(_graph().get_state, {"configurable": {"thread_id": session_id}})
         values = snapshot.values if isinstance(getattr(snapshot, "values", None), dict) else {}
@@ -269,17 +290,12 @@ async def reserve_resume(
                 raise HTTPException(409, "Stale clarification")
             if not getattr(snapshot, "next", ()):
                 raise HTTPException(409, "Task is not waiting for input")
-        elif kind == "confirmation":
+        else:
             if pending or interrupt_type == "awaiting_input":
                 raise HTTPException(409, "Use the clarification endpoint for this task")
             if interrupt_type != "human_confirmation":
                 raise HTTPException(409, "No pending human confirmation")
-        elif kind == "cancel":
-            if clarification_id and pending.get("clarification_id") != clarification_id:
-                raise HTTPException(409, "Stale clarification")
-            if not pending and interrupt_type != "human_confirmation":
-                raise HTTPException(409, "Task is not waiting")
-        return dict(values), ResumeLease(lock)
+        return dict(values), lock
     except BaseException:
         release_resume(lock)
         raise
@@ -351,15 +367,99 @@ async def clarify_stream(request: ClarificationRequest) -> StreamingResponse:
     )
 
 
-@router.post("/recommend/cancel")
+def _legacy_cancel_matches(graph: Any, snapshot: Any, wait_id: str) -> bool:
+    # The old writer cleared pending_input in its cancellation checkpoint. The immediate
+    # parent can prove the identity of an input wait, even after the Agent restarts.
+    if not snapshot.parent_config or (snapshot.metadata or {}).get("source") != "update":
+        raise HTTPException(503, "checkpoint_unavailable")
+    previous = graph.get_state(snapshot.parent_config)
+    if not previous.values or previous.values.get("execution_cancelled"):
+        raise HTTPException(503, "checkpoint_unavailable")
+    kind = _interrupt_type(previous)
+    if kind == "awaiting_input":
+        pending = previous.values.get("pending_input") or {}
+        return bool(pending.get("clarification_id") == wait_id)
+    if kind == "human_confirmation":
+        return bool(previous.values.get("wait_id") == wait_id)
+    raise HTTPException(503, "checkpoint_unavailable")
+
+
+def _cancel_checkpoint(request: CancelWaitingRequest) -> dict[str, str]:
+    wait_id = request.wait_id or request.clarification_id
+    if not wait_id or (request.clarification_id and request.clarification_id != wait_id):
+        raise HTTPException(409, {"code": "stale_wait"})
+    graph = _graph()
+    saver = graph.checkpointer
+    if not isinstance(getattr(saver, "conn", None), sqlite3.Connection):
+        raise HTTPException(503, "checkpoint_unavailable")
+    # A SqliteSaver can also wrap :memory: or a temporary unnamed database.
+    with saver.cursor(transaction=False) as cursor:
+        if not any(name == "main" and file for _, name, file in cursor.execute("PRAGMA database_list")):
+            raise HTTPException(503, "checkpoint_unavailable")
+    config = {"configurable": {"thread_id": request.session_id}}
+    snapshot = graph.get_state(config)
+    values = snapshot.values
+    if not values:
+        raise HTTPException(503, "checkpoint_unavailable")
+    receipt = {"session_id": request.session_id, "wait_id": wait_id, "status": "CANCELLED"}
+    if values.get("execution_cancelled"):
+        recorded = values.get("cancelled_wait_id")
+        if recorded == wait_id:
+            return receipt
+        if recorded or not _legacy_cancel_matches(graph, snapshot, wait_id):
+            raise HTTPException(409, {"code": "stale_wait"})
+    else:
+        kind = _interrupt_type(snapshot)
+        pending = values.get("pending_input") or {}
+        if kind == "awaiting_input":
+            current = pending.get("clarification_id")
+        elif kind == "human_confirmation" and not request.clarification_id:
+            current = values.get("wait_id")
+        else:
+            current = None
+        if current != wait_id:
+            raise HTTPException(409, {"code": "stale_wait"})
+    graph.update_state(
+        config,
+        {
+            "execution_cancelled": True,
+            "cancelled_wait_id": wait_id,
+            "wait_id": None,
+            "pending_input": None,
+            "awaiting_human_confirmation": False,
+            "pending_sub_questions": [],
+        },
+    )
+    return receipt
+
+
+@router.post(
+    "/recommend/cancel",
+    response_model=CancelWaitingReceipt,
+    responses={
+        409: {"model": CancelConflictResponse, "description": "Retry busy. A stale_wait targets another turn."},
+        503: {"model": CancelUnavailableResponse, "description": "Durable checkpoint unavailable. Retry later."},
+    },
+)
 async def cancel_waiting(request: CancelWaitingRequest) -> dict[str, str]:
-    _, lock = await reserve_resume(request.session_id, kind="cancel", clarification_id=request.clarification_id)
+    lock = await _acquire_session(request.session_id, cancelling=True)
+
+    async def write_and_release() -> dict[str, str]:
+        try:
+            return await asyncio.to_thread(_cancel_checkpoint, request)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            log_exception(logger, "CANCEL_CHECKPOINT_UNAVAILABLE", session_id=request.session_id)
+            raise HTTPException(503, "checkpoint_unavailable") from exc
+        finally:
+            lock.release()
+
+    # A disconnected caller cannot interrupt the SQLite thread or release its lease early.
+    write = asyncio.create_task(write_and_release())
     try:
-        await asyncio.to_thread(
-            _graph().update_state,
-            {"configurable": {"thread_id": request.session_id}},
-            {"execution_cancelled": True, "pending_input": None},
-        )
-        return {"status": "CANCELLED", "session_id": request.session_id}
-    finally:
-        release_resume(lock)
+        return await asyncio.shield(write)
+    except asyncio.CancelledError:
+        # The request will no longer consume any exception from this detached write.
+        write.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        raise

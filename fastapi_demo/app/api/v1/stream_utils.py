@@ -35,14 +35,15 @@ def _execution_budget(agent: Any, graph_input: Any, config: dict[str, Any]) -> t
     return remaining, spent
 
 
-def _persist_execution_time(agent: Any, config: dict[str, Any], spent: int) -> None:
+def _persist_execution_time(agent: Any, config: dict[str, Any], spent: int, run_id: str) -> str | None:
     """Include orchestration time; interrupted wall-clock waiting is never charged."""
     if not callable(getattr(agent, "get_state", None)) or not callable(getattr(agent, "update_state", None)):
-        return
+        return None
     snapshot = agent.get_state(config)
     values = getattr(snapshot, "values", {})
     if isinstance(values, dict) and values:
         updates: dict[str, Any] = {"active_elapsed_ms": max(spent, int(values.get("active_elapsed_ms", 0)))}
+        wait_id: str | None = None
         # update_state preserves the next node but may clear its task-local
         # interrupt object. Persist the waiting payload before that happens.
         for task in getattr(snapshot, "tasks", ()):
@@ -52,13 +53,19 @@ def _persist_execution_time(agent: Any, config: dict[str, Any], spent: int) -> N
                     continue
                 if payload.get("type") == "awaiting_input":
                     updates["pending_input"] = payload.get("pending_input")
+                    wait_id = updates["pending_input"]["clarification_id"]
                     updates["awaiting_human_confirmation"] = False
                 elif payload.get("type") == "human_confirmation":
+                    # A resumed turn gets a new run ID even when the questions are identical.
+                    wait_id = run_id
                     updates["pending_input"] = None
                     updates["awaiting_human_confirmation"] = True
                     updates["human_confirmation_done"] = False
                     updates["pending_sub_questions"] = payload.get("sub_questions", [])
+        updates["wait_id"] = wait_id
         agent.update_state(config, updates)
+        return wait_id
+    return None
 
 
 def _sse(event: str, payload: dict[str, Any] | None = None) -> str:
@@ -185,8 +192,10 @@ async def run_agent_stream_async(
         timeout_seconds=timeout_seconds,
     ):
         if item is None:
-            await asyncio.to_thread(_persist_execution_time, agent, config or {}, prior_spent + _control.elapsed_ms)
-            yield ("__execution__", {"run_id": _control.run_id, "elapsed_ms": _control.elapsed_ms})
+            wait_id = await asyncio.to_thread(
+                _persist_execution_time, agent, config or {}, prior_spent + _control.elapsed_ms, _control.run_id
+            )
+            yield ("__execution__", {"run_id": _control.run_id, "elapsed_ms": _control.elapsed_ms, "wait_id": wait_id})
         else:
             yield item
 
@@ -207,14 +216,16 @@ async def run_agent_async(agent: Any, graph_input: Any, config: dict[str, Any] |
         session_id=session_id,
         timeout_seconds=timeout_seconds,
     )
-    await asyncio.to_thread(_persist_execution_time, agent, config, prior_spent + control.elapsed_ms)
+    wait_id = await asyncio.to_thread(
+        _persist_execution_time, agent, config, prior_spent + control.elapsed_ms, control.run_id
+    )
     logger.info(
         "AGENT_INVOKE_DONE run_id=%s elapsed_ms=%d",
         control.run_id,
         int((time.perf_counter() - started_at) * 1000),
     )
     if isinstance(result, dict):
-        result["_execution"] = {"run_id": control.run_id, "elapsed_ms": control.elapsed_ms}
+        result["_execution"] = {"run_id": control.run_id, "elapsed_ms": control.elapsed_ms, "wait_id": wait_id}
     return result
 
 

@@ -109,6 +109,7 @@ class RecommendationResponse(BaseModel):
     final_answer: str = Field(..., description="Final answer")
     clarification: dict[str, Any] | None = None
     pending_input: dict[str, Any] | None = None
+    wait_id: str | None = Field(default=None, description="Persistent identifier of the current waiting turn")
     route_decisions: list[dict[str, Any]] = Field(default_factory=list)
     evidence_incomplete: bool = False
     candidates: list[dict[str, Any]] | None = Field(
@@ -169,6 +170,25 @@ class ClarificationRequest(BaseModel):
 class CancelWaitingRequest(BaseModel):
     session_id: str = Field(min_length=1)
     clarification_id: str | None = None
+    wait_id: str | None = Field(default=None, min_length=1, description="Wait to cancel or acknowledge again")
+
+
+class CancelWaitingReceipt(BaseModel):
+    session_id: str
+    wait_id: str
+    status: Literal["CANCELLED"]
+
+
+class CancelConflictDetail(BaseModel):
+    code: Literal["busy", "stale_wait"]
+
+
+class CancelConflictResponse(BaseModel):
+    detail: CancelConflictDetail
+
+
+class CancelUnavailableResponse(BaseModel):
+    detail: Literal["checkpoint_unavailable"]
 
 
 class SessionStateResponse(BaseModel):
