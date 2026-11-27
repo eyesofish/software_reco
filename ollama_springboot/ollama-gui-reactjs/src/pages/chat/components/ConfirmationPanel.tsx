@@ -4,6 +4,10 @@ interface ConfirmationPanelProps {
   taskStatus : TaskStatus,
   subQuestions : string[],
   isConfirming : boolean,
+  cancelPending ?: boolean,
+  cancelDisabled ?: boolean,
+  cancelLabel ?: string,
+  onCancel ?: () => Promise<void>,
   taskId ?: string,
   onConfirm : () => Promise<void>
 }
@@ -12,6 +16,7 @@ export default function ConfirmationPanel ({
   taskStatus,
   subQuestions,
   isConfirming,
+  cancelPending, cancelDisabled, cancelLabel, onCancel,
   taskId,
   onConfirm
 } : ConfirmationPanelProps) {
@@ -20,7 +25,7 @@ export default function ConfirmationPanel ({
   }
 
   const hasSubQuestions = subQuestions.length > 0
-  const canConfirm = !!taskId && !isConfirming
+  const canConfirm = !!taskId && !isConfirming && !cancelPending
 
   return (
     <div className='hitlPanel'>
@@ -50,6 +55,8 @@ export default function ConfirmationPanel ({
       >
         {isConfirming ? 'Confirming...' : 'Confirm and Continue'}
       </button>
+      {onCancel && <button className='clarificationCancel' disabled={isConfirming || cancelDisabled}
+        onClick={() => { void onCancel() }} type='button'>{cancelLabel}</button>}
     </div>
   )
 }

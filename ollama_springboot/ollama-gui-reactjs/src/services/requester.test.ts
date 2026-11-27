@@ -1,9 +1,37 @@
-import { streamChatRequester, streamRecommendRequester, streamClarifyRequester } from './requester'
+import { cancelWaitingTaskRequester, getTaskRequester, streamChatRequester, streamRecommendRequester, streamClarifyRequester } from './requester'
 import { TextDecoder, TextEncoder } from 'util'
 import { setSession } from './auth'
 
 beforeEach(() => setSession({ access_token: 'test-token', token_type: 'Bearer', expires_in: 1800, user: { id: 'user-a', username: 'alice' } }))
 afterEach(() => setSession(null))
+
+test('cancel sends the displayed wait id and preserves a pending acknowledgement as HTTP 503', async () => {
+  global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 503, text: async () => '{"code":"cancel_pending"}' })
+  await expect(cancelWaitingTaskRequester('http://localhost:8080', 'task-A', 'wait-A'))
+    .rejects.toMatchObject({ status: 503, code: 'cancel_pending' })
+  const [[url, request]] = (fetch as jest.Mock).mock.calls
+  expect(url).toBe('http://localhost:8080/api/v1/recommend/tasks/task-A/cancel')
+  expect(request.method).toBe('POST')
+  expect(request.headers.get('Authorization')).toBe('Bearer test-token')
+  expect(JSON.parse(request.body)).toEqual({ wait_id: 'wait-A' })
+})
+
+test.each(['POST', 'GET'])('a hung task %s request releases its caller after the deadline', async method => {
+  jest.useFakeTimers()
+  try {
+    global.fetch = jest.fn((_url, init) => new Promise<Response>((_resolve, reject) => {
+      if (!init?.signal) throw new Error('Task request did not provide a deadline signal')
+      init.signal.addEventListener('abort', () => reject(new DOMException('Request timed out', 'AbortError')))
+    }))
+    const base = 'http://localhost:8080'
+    const result = method === 'POST' ? cancelWaitingTaskRequester(base, 'task-A', 'wait-A') : getTaskRequester(base, 'task-A')
+    const aborted = expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    jest.advanceTimersByTime(10_000)
+    await aborted
+  } finally {
+    jest.useRealTimers()
+  }
+})
 
 test('a running replay follows the existing task and sends the request key only on the original POST', async () => {
   global.TextDecoder = TextDecoder as typeof global.TextDecoder

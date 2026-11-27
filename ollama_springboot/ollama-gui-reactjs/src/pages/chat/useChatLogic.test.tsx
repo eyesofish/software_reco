@@ -13,7 +13,7 @@ import useChatLogic from './useChatLogic'
 jest.mock('~/services/requester', () => ({
   ...jest.requireActual('~/services/requester'),
   streamChatRequester: jest.fn(), streamChatConfirmRequester: jest.fn(), streamClarifyRequester: jest.fn(),
-  listConversationTasksRequester: jest.fn(), cancelWaitingTaskRequester: jest.fn()
+  listConversationTasksRequester: jest.fn(), cancelWaitingTaskRequester: jest.fn(), getTaskRequester: jest.fn()
 }))
 jest.mock('~/services/scroller', () => () => undefined)
 jest.mock('~/stores/config', () => ({ useConfig: () => ({ autoSaveChats: false, modelUrl: 'http://localhost:8080', modelName: 'test' }) }))
@@ -148,7 +148,7 @@ test('reload restores waiting input from server task state', async () => {
 test('a failed resume keeps the waiting task available for retry or cancellation', async () => {
   ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValue([{ task_id: 'task-2', status: 'PENDING_INPUT', pending_input: { clarification_id: 'input-2', prompt: 'More detail' } }])
   ;(requester.streamClarifyRequester as jest.Mock).mockRejectedValue(new Error('Network unavailable'))
-  ;(requester.cancelWaitingTaskRequester as jest.Mock).mockResolvedValue({ task_id: 'task-2', status: 'CANCELLED' })
+  ;(requester.cancelWaitingTaskRequester as jest.Mock).mockResolvedValue({ task_id: 'task-2', wait_id: 'input-2', status: 'CANCELLED' })
   mount()
   await waitFor(() => expect(logic.pendingInput?.clarification_id).toBe('input-2'))
   await act(async () => { await logic.handleInputSubmit('Linux') })
@@ -156,9 +156,77 @@ test('a failed resume keeps the waiting task available for retry or cancellation
   expect(logic.pendingInput?.clarification_id).toBe('input-2')
   expect(logic.error).toBe('Network unavailable')
   await act(async () => { await logic.handleCancelWaiting() })
-  expect(requester.cancelWaitingTaskRequester).toHaveBeenCalledWith('http://localhost:8080', 'task-2')
+  expect(requester.cancelWaitingTaskRequester).toHaveBeenCalledWith('http://localhost:8080', 'task-2', 'input-2')
   expect(logic.taskStatus).toBe('CANCELLED')
   expect(logic.pendingInput).toBeUndefined()
+})
+
+const waitingTask = { task_id: 'task-A', status: 'PENDING_INPUT', wait_id: 'wait-A',
+  pending_input: { clarification_id: 'wait-A', kind: 'execution', prompt: 'Platform?' } }
+const cancelledTask = { task_id: 'task-A', wait_id: 'wait-A', status: 'CANCELLED' }
+
+test('one cancellation blocks submitting and sending until the background result arrives', async () => {
+  ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValue([waitingTask])
+  const cancel = requester.cancelWaitingTaskRequester as jest.Mock
+  let failPost!: (error : Error) => void
+  cancel.mockImplementationOnce(() => new Promise((_resolve, reject) => { failPost = reject }))
+  ;(requester.getTaskRequester as jest.Mock)
+    .mockResolvedValueOnce({ ...waitingTask, cancel_pending: true })
+    .mockResolvedValueOnce(cancelledTask)
+  ;(requester.streamChatRequester as jest.Mock).mockImplementationOnce(async (_url, _payload, emit) => readyEvents(emit, 'old', 'task-B'))
+  mount()
+  await waitFor(() => expect(logic.waitId).toBe('wait-A'))
+  act(() => { void logic.handleCancelWaiting(); void logic.handleCancelWaiting() })
+  expect(cancel).toHaveBeenCalledTimes(1)
+  await act(async () => { await logic.handleInputSubmit('Linux') })
+  expect(requester.streamClarifyRequester).not.toHaveBeenCalled()
+  await act(async () => { failPost(new requester.HttpRequestError(503, 'Cancel pending', 'cancel_pending')) })
+  expect(logic.cancellation).toBe('checking')
+  act(() => { logic.textAreaRef.current!.value = 'New request'; logic.requestHandler() })
+  expect(requester.streamChatRequester).not.toHaveBeenCalled()
+  await waitFor(() => expect(logic.taskStatus).toBe('CANCELLED'), { timeout: 3000 })
+  expect(logic.pendingInput).toBeUndefined()
+  act(() => logic.requestHandler())
+  await waitFor(() => expect(logic.taskId).toBe('task-B'))
+  expect(requester.streamChatRequester).toHaveBeenCalledTimes(1)
+  expect(storedChats[0].filter(message => message.content === 'New request')).toHaveLength(1)
+})
+
+test('reload resumes polling and a late read for A cannot close a later wait in the same conversation', async () => {
+  ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValue([{ ...waitingTask, cancel_pending: true }])
+  let oldPoll!: (result : typeof cancelledTask) => void
+  ;(requester.getTaskRequester as jest.Mock).mockImplementationOnce(() => new Promise(resolve => { oldPoll = resolve }))
+  ;(requester.cancelWaitingTaskRequester as jest.Mock).mockResolvedValueOnce(cancelledTask)
+  mount()
+  await waitFor(() => expect(requester.getTaskRequester).toHaveBeenCalledTimes(1))
+  expect(requester.cancelWaitingTaskRequester).not.toHaveBeenCalled()
+  const oldCancel = logic.handleCancelWaiting
+  await act(async () => { await logic.handleCancelWaiting() })
+  expect(logic.taskStatus).toBe('CANCELLED')
+  ;(requester.streamChatRequester as jest.Mock).mockImplementationOnce(async (_url, _payload, emit) => {
+    emit({ type: 'meta', task_id: 'task-B', conversation_id: 'old', status: 'GENERATING' })
+    emit({ type: 'awaiting_confirmation', task_id: 'task-B', conversation_id: 'old', wait_id: 'wait-B', sub_questions: ['Next?'] })
+  })
+  act(() => { logic.textAreaRef.current!.value = 'Second request'; logic.requestHandler() })
+  await waitFor(() => expect(logic.waitId).toBe('wait-B'))
+  await act(async () => { await oldCancel() })
+  expect(requester.cancelWaitingTaskRequester).toHaveBeenCalledTimes(1)
+  await act(async () => { oldPoll(cancelledTask) })
+  expect(logic.taskId).toBe('task-B')
+  expect(logic.taskStatus).toBe('PENDING_CONFIRM')
+  expect(logic.waitId).toBe('wait-B')
+})
+
+test('stale cancel refreshes the current wait and keeps its confirmation available', async () => {
+  ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValue([waitingTask])
+  ;(requester.cancelWaitingTaskRequester as jest.Mock).mockRejectedValueOnce(new requester.HttpRequestError(409, 'stale_wait'))
+  ;(requester.getTaskRequester as jest.Mock).mockResolvedValueOnce({ task_id: 'task-A', wait_id: 'next', status: 'PENDING_CONFIRM', sub_questions: ['Next?'] })
+  mount()
+  await waitFor(() => expect(logic.waitId).toBe('wait-A'))
+  await act(async () => { await logic.handleCancelWaiting() })
+  await waitFor(() => expect(logic.waitId).toBe('next'))
+  expect(logic.taskStatus).toBe('PENDING_CONFIRM')
+  expect(logic.cancellation).toBeUndefined()
 })
 
 test('streaming continues after automatic navigation into a newly created conversation', async () => {
