@@ -49,7 +49,8 @@ def frames(raw: str):
             yield json.loads(data)
 
 
-def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool = False, postgres_restart: bool = False):
+def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool = False, postgres_restart: bool = False,
+        cancel_probe=None):
     if postgres_restart and (browser_test or not os.getenv("CHAT_TEST_DB_URL", "").startswith("jdbc:postgresql:")):
         raise ValueError("--postgres-restart needs CHAT_TEST_DB_URL for a dedicated PostgreSQL test database")
     credentials = dict(line.split("=", 1) for line in initialize().read_text().splitlines() if "=" in line)
@@ -58,7 +59,8 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
         credentials["DEMO_ALICE_PASSWORD"] = "alice-ui-test-password"
         credentials["DEMO_BOB_PASSWORD"] = "bob-ui-test-password"
     env = os.environ | credentials
-    logs = ROOT / ".runtime" / "auth-demo-verification.log"
+    report_name = "cancel-restart-verification" if cancel_probe else "auth-demo-verification"
+    logs = ROOT / ".runtime" / f"{report_name}.log"
     if build:
         wrapper = BACKEND / ("mvnw.cmd" if os.name == "nt" else "mvnw")
         with logs.open("w", encoding="utf-8") as output:
@@ -111,6 +113,8 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
                 self.end_headers()
                 return
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if cancel_probe and cancel_probe.handle(self, data):
+                return
             if self.path.endswith("/routing/resolve"):
                 if postgres_restart and data["query"] == retry_question:
                     routing_started.set()
@@ -158,7 +162,6 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
                 )
 
     agent = ThreadingHTTPServer(("127.0.0.1", 0), Agent)
-    threading.Thread(target=agent.serve_forever, daemon=True).start()
     with socket.socket() as socket_probe:
         if backend_port and socket_probe.connect_ex(("127.0.0.1", backend_port)) == 0:
             raise RuntimeError(f"Port {backend_port} is already in use; choose another port")
@@ -169,7 +172,7 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
     command = [
         java,
         "-jar",
-        str(jars[0]),
+        str(cancel_probe.copy_jar(jars[0]) if cancel_probe else jars[0]),
         f"--server.port={port}",
         f"--app.fastapi.base-url=http://127.0.0.1:{agent.server_port}",
         "--app.cors.allowed-origins=http://localhost:3000,http://localhost:3007,http://127.0.0.1:3007",
@@ -177,6 +180,8 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
     if postgres_restart:
         command.extend(["--spring.profiles.active=postgres", f"--spring.datasource.url={env['CHAT_TEST_DB_URL']}",
                         "--app.routing.mode=live", "--app.routing.traffic-percent=100"])
+        if cancel_probe:
+            command.extend(["--app.cancel.retry-base-ms=500", "--app.cancel.reconcile-delay-ms=250"])
     else:
         command.append("--spring.datasource.url=jdbc:h2:mem:offline_auth_demo;DB_CLOSE_DELAY=-1")
     results = []
@@ -235,8 +240,10 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
             raise
 
     with logs.open("a", encoding="utf-8") as output:
-        process = start(output)
+        threading.Thread(target=agent.serve_forever, daemon=True).start()
+        process = None
         try:
+            process = start(output)
             tokens = {}
             for username in ("alice", "bob"):
                 status, raw = request(
@@ -318,7 +325,15 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
                 "all upstream calls carry service authentication",
                 bool(upstream_calls) and all(call["authorized"] for call in upstream_calls),
             )
-            if postgres_restart:
+            if cancel_probe:
+                cancel_probe.before_restart(base, a, check)
+                previous_pid = process.pid
+                stop(process)
+                cancel_probe.accept_replies()
+                process = start(output)
+                check("Spring runs in a replacement JVM", process.pid != previous_pid)
+                cancel_probe.after_restart(base, a, check)
+            elif postgres_restart:
                 body = {"routing_mode": "new", "messages": [{"role": "user", "content": retry_question}]}
                 key = str(uuid.uuid4())
                 before = len(upstream_calls)
@@ -352,18 +367,20 @@ def run(build: bool, serve_for: int, backend_port: int = 0, browser_test: bool =
                       status == 200 and any(m.get("role") == "assistant" and m.get("content") == "Hello world"
                                             for m in json.loads(raw)["messages"]))
             report = {
-                "mode": "offline HTTP Agent stub; no real model calls",
+                "mode": "PostgreSQL JVM restart; real FastAPI cancel and SQLite checkpoint; controlled generation"
+                        if cancel_probe else "offline HTTP Agent stub; no real model calls",
                 "checks": results,
                 "upstream_calls": len(upstream_calls),
             }
-            report_path = ROOT / ".runtime" / "auth-demo-verification.json"
+            report_path = ROOT / ".runtime" / f"{report_name}.json"
             report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
             print(f"Report: {report_path}", flush=True)
             if serve_for:
                 print(f"Demo backend: {base} (available for {serve_for} seconds)", flush=True)
                 time.sleep(serve_for)
         finally:
-            stop(process)
+            if process is not None and process.poll() is None:
+                stop(process)
             agent.shutdown()
             agent.server_close()
 
