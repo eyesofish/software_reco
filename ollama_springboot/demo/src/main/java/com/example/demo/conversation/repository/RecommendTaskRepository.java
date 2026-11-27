@@ -31,6 +31,10 @@ public interface RecommendTaskRepository extends JpaRepository<RecommendTaskEnti
 
     Optional<RecommendTaskEntity> findTopByFastapiSessionIdOrderByCreatedAtDesc(String fastapiSessionId);
 
+    @Query("select t.id from RecommendTaskEntity t where t.cancelOperationId is not null " +
+            "and t.cancelRetryAt <= :now order by t.cancelRetryAt, t.id")
+    List<String> findDueCancellationIds(@Param("now") java.time.Instant now, org.springframework.data.domain.Pageable page);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from RecommendTaskEntity t where t.status in :statuses and (t.lastHeartbeatAt is null or t.lastHeartbeatAt < :cutoff or t.expireAt < :now)")
     List<RecommendTaskEntity> lockStalledCandidates(@Param("statuses") Collection<RecommendTaskStatus> statuses,

@@ -2,6 +2,10 @@ server:
   port: 8080
 
 spring:
+  task:
+    scheduling:
+      pool:
+        size: 2
   jackson:
     property-naming-strategy: SNAKE_CASE
   datasource:

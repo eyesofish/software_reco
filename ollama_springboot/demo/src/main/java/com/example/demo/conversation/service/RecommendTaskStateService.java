@@ -192,8 +192,7 @@ public class RecommendTaskStateService {
         task.setConversation(conversation);
         task.setFastapiSessionId(fastapiSessionId);
         applyCanonicalTaskState(task, status, subQuestions, assistantMessage, errorMessage);
-        if (status == RecommendTaskStatus.PENDING_INPUT && fastapiResponse != null)
-            task.setPendingInput(serializeMap(fastapiResponse.getPendingInput()));
+        if (fastapiResponse != null) recordWait(task, fastapiResponse.getWaitId(), fastapiResponse.getPendingInput());
         task.setProgress(progressForStatus(status));
         task.setLastHeartbeatAt(Instant.now());
         task.setExpireAt(Instant.now().plus(TASK_EXPIRE_AFTER));
@@ -295,12 +294,13 @@ public class RecommendTaskStateService {
                 applyCanonicalTaskState(task, RecommendTaskStatus.PENDING_INPUT, List.of(), null, null);
                 Object pending = payload == null ? null : payload.get("pending_input");
                 if (!(pending instanceof Map)) throw new IllegalArgumentException("awaiting_input requires pending_input");
-                task.setPendingInput(serializeMap((Map<?, ?>) pending));
+                recordWait(task, asText(payload.get("wait_id")), (Map<?, ?>) pending);
                 task.setLastHeartbeatAt(now);
             }
             case "awaiting_confirmation" -> {
                 List<String> pending = normalizeSubQuestions(payload == null ? null : payload.get("sub_questions"));
                 applyCanonicalTaskState(task, RecommendTaskStatus.PENDING_CONFIRM, pending, null, null);
+                recordWait(task, asText(payload == null ? null : payload.get("wait_id")), null);
                 task.setProgress(progressForStatus(RecommendTaskStatus.PENDING_CONFIRM));
                 task.setLastHeartbeatAt(now);
             }
@@ -377,10 +377,13 @@ public class RecommendTaskStateService {
         }
 
         task = applyLifecycleRules(task, Instant.now());
+        if (task.getStatus() == RecommendTaskStatus.CANCELLED)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Task was cancelled");
         if (isTerminal(task.getStatus()) || task.getStatus() == RecommendTaskStatus.EXPIRED) {
             return toResponse(task);
         }
 
+        requireNoCancellation(task);
         if (task.getStatus() != RecommendTaskStatus.PENDING_CONFIRM)
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Task is not awaiting confirmation");
         String normalizedAction = normalizeAction(action);
@@ -428,6 +431,7 @@ public class RecommendTaskStateService {
         if (isTerminal(task.getStatus()) || task.getStatus() == RecommendTaskStatus.EXPIRED) {
             throw new IllegalStateException("task is not confirmable");
         }
+        requireNoCancellation(task);
         if (task.getStatus() != RecommendTaskStatus.PENDING_CONFIRM)
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Task is not awaiting confirmation");
         String normalizedAction = normalizeAction(action);
@@ -474,6 +478,7 @@ public class RecommendTaskStateService {
         RecommendTaskEntity task = recommendTaskRepository.lockById(taskId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Task not found"));
         task = applyLifecycleRules(task, Instant.now());
+        requireNoCancellation(task);
         Map<String, Object> pending = deserializeMap(task.getPendingInput());
         if (task.getStatus() != RecommendTaskStatus.PENDING_INPUT
                 || !clarificationId.equals(pending.get("clarification_id")))
@@ -513,7 +518,7 @@ public class RecommendTaskStateService {
                 || !preparation.reservationId().equals(pending.get("_resume_reservation_id"))) return false;
         pending.remove("_resume_reservation_id");
         applyCanonicalTaskState(task, RecommendTaskStatus.PENDING_INPUT, List.of(), null, null);
-        task.setPendingInput(serializeMap(pending));
+        recordWait(task, preparation.clarificationId(), pending);
         task.setLastHeartbeatAt(Instant.now());
         recommendTaskRepository.save(task);
         return true;
@@ -537,19 +542,34 @@ public class RecommendTaskStateService {
         });
     }
 
-    @Transactional
-    public RecommendTaskStateResponse cancelWaitingTask(String taskId) {
-        RecommendTaskEntity task = recommendTaskRepository.lockById(taskId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Task not found"));
-        if (task.getStatus() == RecommendTaskStatus.CANCELLED) return toResponse(task);
-        if (task.getStatus() != RecommendTaskStatus.PENDING_INPUT && task.getStatus() != RecommendTaskStatus.PENDING_CONFIRM)
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Only a waiting task can be cancelled here");
-        String clarificationId = asText(deserializeMap(task.getPendingInput()).get("clarification_id"));
-        fastApiClient.cancelWaiting(task.getFastapiSessionId(), clarificationId);
+    void finishCancellation(RecommendTaskEntity task) {
         applyCanonicalTaskState(task, RecommendTaskStatus.CANCELLED, List.of(), null, null);
+        task.setProgress(progressForStatus(RecommendTaskStatus.CANCELLED));
         task.setLastHeartbeatAt(Instant.now());
-        cancelHeartbeat(taskId);
-        return toResponse(recommendTaskRepository.save(task));
+        cancelHeartbeat(task.getId());
+    }
+
+    private void requireNoCancellation(RecommendTaskEntity task) {
+        if (task.getCancelOperationId() != null)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Cancellation is pending for this waiting round");
+    }
+
+    String currentWaitId(RecommendTaskEntity task) {
+        if (task.getWaitId() != null || task.getStatus() != RecommendTaskStatus.PENDING_INPUT) return task.getWaitId();
+        // Older input tasks already persisted the Agent's round identity inside the clarification payload.
+        return trimToNull(asText(deserializeMap(task.getPendingInput()).get("clarification_id")));
+    }
+
+    private void recordWait(RecommendTaskEntity task, String waitId, Map<?, ?> pending) {
+        if (task.getStatus() == RecommendTaskStatus.PENDING_INPUT) {
+            task.setPendingInput(serializeMap(pending));
+            String clarificationId = pending == null ? null : trimToNull(asText(pending.get("clarification_id")));
+            if (waitId != null && !waitId.equals(clarificationId))
+                throw new IllegalArgumentException("Agent returned inconsistent waiting identifiers");
+            task.setWaitId(clarificationId);
+        } else if (task.getStatus() == RecommendTaskStatus.PENDING_CONFIRM) {
+            task.setWaitId(trimToNull(waitId));
+        }
     }
 
     private String serializeResultMetadata(Map<String, Object> payload) {
@@ -733,8 +753,7 @@ public class RecommendTaskStateService {
                 ? firstNonBlank(trimToNull(task.getErrorMessage()), "confirm failed")
                 : null;
         applyCanonicalTaskState(task, nextStatus, pending, finalResult, nextError);
-        if (nextStatus == RecommendTaskStatus.PENDING_INPUT && response != null)
-            task.setPendingInput(serializeMap(response.getPendingInput()));
+        if (response != null) recordWait(task, response.getWaitId(), response.getPendingInput());
         task.setProgress(progressForStatus(nextStatus));
         task.setLastHeartbeatAt(Instant.now());
 
@@ -770,7 +789,9 @@ public class RecommendTaskStateService {
         recommendTaskRepository.save(task);
     }
 
-    private RecommendTaskEntity applyLifecycleRules(RecommendTaskEntity task, Instant now) {
+    RecommendTaskEntity applyLifecycleRules(RecommendTaskEntity task, Instant now) {
+        // A registered cancellation must settle even if the original wait expires during an outage.
+        if (task.getCancelOperationId() != null) return task;
         boolean changed = false;
 
         Instant expireAt = task.getExpireAt();
@@ -887,7 +908,7 @@ public class RecommendTaskStateService {
         return RecommendTaskStatus.GENERATING;
     }
 
-    private RecommendTaskStateResponse toResponse(RecommendTaskEntity task) {
+    RecommendTaskStateResponse toResponse(RecommendTaskEntity task) {
         RecommendTaskStatus status = task.getStatus();
         List<String> subQuestions = status == RecommendTaskStatus.PENDING_CONFIRM
                 ? deserializeSubQuestions(task.getSubQuestions())
@@ -895,12 +916,14 @@ public class RecommendTaskStateService {
         String finalResult = (status == RecommendTaskStatus.DONE || status == RecommendTaskStatus.INCOMPLETE)
                 ? firstNonBlank(task.getFinalResult(), "")
                 : "";
-        String errorMessage = isFailureStatus(status) ? task.getErrorMessage() : null;
+        String errorMessage = task.getErrorMessage();
 
         RecommendTaskStateResponse response = new RecommendTaskStateResponse();
         response.setTaskId(task.getId());
         response.setConversationId(task.getConversation() == null ? null : task.getConversation().getId());
         response.setStatus(status.name());
+        response.setWaitId(currentWaitId(task));
+        response.setCancelPending(task.getCancelOperationId() != null);
         response.setPendingInput(status == RecommendTaskStatus.PENDING_INPUT ? deserializeMap(task.getPendingInput()) : null);
         response.setSubQuestions(subQuestions);
         response.setFinalResult(finalResult);
@@ -933,6 +956,7 @@ public class RecommendTaskStateService {
             String errorMessage
     ) {
         task.setStatus(status);
+        if (status != RecommendTaskStatus.CANCELLED) task.setWaitId(null);
         if (status != RecommendTaskStatus.PENDING_INPUT) task.setPendingInput(null);
         task.setSubQuestions(
                 serializeSubQuestions(

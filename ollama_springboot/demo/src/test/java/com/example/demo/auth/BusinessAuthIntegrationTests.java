@@ -74,6 +74,10 @@ class BusinessAuthIntegrationTests {
                     exchange.getResponseHeaders().set("Content-Type", "image/png");
                     exchange.sendResponseHeaders(200, image.length);
                     exchange.getResponseBody().write(image); exchange.close(); return;
+                } else if (path.endsWith("/cancel")) {
+                    result = JSON.writeValueAsString(Map.of("status", "CANCELLED", "session_id", session,
+                            "wait_id", request.path("wait_id").asText()));
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
                 } else if (path.endsWith("stream")) {
                     Runnable observer = BEFORE_STREAM_REPLY.remove(session);
                     if (observer != null) observer.run();

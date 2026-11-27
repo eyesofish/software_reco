@@ -40,6 +40,21 @@ public class RecommendTaskEntity {
     @Column(name = "pending_input", columnDefinition = "TEXT")
     private String pendingInput;
 
+    @Column(name = "wait_id", length = 128)
+    private String waitId;
+
+    @Column(name = "cancel_operation_id", length = 36)
+    private String cancelOperationId;
+
+    @Column(name = "cancel_retry_at")
+    private Instant cancelRetryAt;
+
+    @Column(name = "cancel_lease_until")
+    private Instant cancelLeaseUntil;
+
+    @Column(name = "cancel_attempts", nullable = false)
+    private int cancelAttempts;
+
     @Column(name = "sub_questions", columnDefinition = "TEXT")
     private String subQuestions;
 

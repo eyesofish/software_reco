@@ -70,4 +70,4 @@ jobs:
           CHAT_TEST_DB_URL: jdbc:postgresql://127.0.0.1:5432/chat_test
           DB_USER: chat_test
           DB_PASSWORD: chat_ci_password
-        run: mvn -B -Dtest=BusinessAuthIntegrationTests test
+        run: mvn -B -Dtest=BusinessAuthIntegrationTests,CancelTaskIntegrationTests test
