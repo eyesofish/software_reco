@@ -110,7 +110,7 @@ start-all.cmd
 
 The startup script launches:
 
-- FastAPI on port `8000`
+- The FastAPI recommendation API on port `8000` by default. To use another address, configure `SERVER_HOST` and `SERVER_PORT` in `fastapi_demo/.env` and set `APP_FASTAPI_BASE_URL` in the launching shell so Spring can reach it.
 - Spring Boot on port `8080`
 - React frontend on port `3000`
 - Elasticsearch in Docker on `http://127.0.0.1:9200` (use `-SkipElasticsearch` for an already managed service)
@@ -305,23 +305,21 @@ continue on another worker without retaining user-derived vectors.
 
 ### 2. Start FastAPI
 
+Load the service credentials in your shell using the [authentication setup](#user-authentication-spring-boot).
+
 ```powershell
 cd fastapi_demo
 python -m pip install -r requirements.txt
-python main.py
+python -m app.main
 ```
 
-Alternative:
+For live reload with the default binding, run
 
 ```powershell
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-Health check:
-
-```text
-http://127.0.0.1:8000/health
-```
+Open `http://127.0.0.1:8000/docs` and look for `POST /api/v1/routing/resolve` to verify the recommendation API is running. Use your configured port if it differs.
 
 ### 3. Start Spring Boot
 

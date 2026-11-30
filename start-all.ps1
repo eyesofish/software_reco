@@ -110,9 +110,8 @@ if (-not $SkipElasticsearch) {
     }
 }
 
-Write-Host "[Start] FastAPI -> http://127.0.0.1:8000" -ForegroundColor Green
-$fastapiCmd = "cd /d `"$FastApiDir`" && python main.py"
-$started += Start-Process -FilePath "cmd.exe" -ArgumentList "/k", $fastapiCmd -WindowStyle Hidden -PassThru
+Write-Host "[Start] FastAPI recommendation API (default http://127.0.0.1:8000)" -ForegroundColor Green
+$started += Start-Process -FilePath "python" -WorkingDirectory $FastApiDir -ArgumentList "-m", "app.main" -WindowStyle Hidden -PassThru
 
 Write-Host "[Start] SpringBoot -> http://127.0.0.1:8080" -ForegroundColor Green
 $springCmd = "cd /d `"$SpringDir`" && mvnw.cmd spring-boot:run"
