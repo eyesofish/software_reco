@@ -16,6 +16,18 @@ npm test -- --watchAll=false --runInBand
 npm run build
 ```
 
+### Browser smoke test
+
+From this directory, install the Python browser test dependency and its matching Chromium once:
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+npm run test:ui
+```
+
+The smoke test builds the current UI, serves it on a temporary loopback port and mocks the business API in the browser. It exercises confirmation and clarification recovery at 1440×900 and 768×900. Five viewport screenshots are written to `.runtime/ui-smoke/`. A failed run also writes `failure-<width>x900.png` for each failing viewport and exits with a nonzero status.
+
 > 👨‍💻 Developed by Matheus Ramalho de Oliveira  
 🏗️ Brazilian Software Engineer  
 ✉️ kastorcode@gmail.com  
