@@ -97,6 +97,8 @@ pnpm-debug.log*
 *.txt
 !.claude/**/*.md
 !CLAUDE.md
+!/README.zh-CN.md
+!/docs/runbook.md
 !/plan/agent-reliability/*.md
 !/plan/local-performance/*.md
 !/plan/spring-business-auth/*.md
