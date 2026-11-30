@@ -39,15 +39,13 @@ complete copy. It does not regenerate embeddings. ES failures degrade the keywor
 channel; they do not block the application or discard Chroma writes. Recovery
 uses startup or manual synchronization, rather than a background retry queue.
 
-```bash
-python main.py
-```
-
-Or:
+Load the service credentials described in the [authentication setup](../README.md#user-authentication-spring-boot), then start the recommendation API from this directory. The local command uses `SERVER_HOST` and `SERVER_PORT` from the application settings.
 
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+python -m app.main
 ```
+
+For live reload, run `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload`.
 
 ## Keyword Retrieval
 
