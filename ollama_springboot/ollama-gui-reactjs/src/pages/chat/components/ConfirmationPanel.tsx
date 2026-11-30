@@ -15,6 +15,11 @@ export default function ConfirmationPanel ({
   taskId,
   onConfirm
 } : ConfirmationPanelProps) {
+  if (taskStatus === 'CONFIRM_UNKNOWN') {
+    return <button className='hitlConfirmButton' disabled={!taskId} onClick={() => { void onConfirm() }} type='button'>
+      Check confirmation status
+    </button>
+  }
   if (taskStatus !== 'PENDING_CONFIRM') {
     return null
   }
