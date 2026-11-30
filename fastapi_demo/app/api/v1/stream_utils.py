@@ -7,7 +7,7 @@ from typing import Any
 
 from langgraph.types import Command
 
-from software_recommend_system.execution_control import run_controlled, stream_controlled
+from software_recommend_system.execution_control import RunStartRejected, run_controlled, stream_controlled
 from software_recommend_system.observability import traceable
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,13 @@ def _sse(event: str, payload: dict[str, Any] | None = None) -> str:
     body = dict(payload or {})
     body.setdefault("type", event)
     return f"event: {event}\ndata: {json.dumps(body, ensure_ascii=False, default=str)}\n\n"
+
+
+def _run_start_error_frame(session_id: str, exc: RunStartRejected) -> str:
+    return _sse(
+        "error",
+        {"session_id": session_id, "stop_reason": exc.stop_reason, "message": "Request could not start."},
+    )
 
 
 def _to_stream_mode_chunk(item: Any) -> tuple[str, Any]:

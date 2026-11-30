@@ -15,11 +15,7 @@ from typing import Any
 from fastapi import HTTPException
 from langgraph.types import Command
 
-from software_recommend_system.execution_control import (
-    RunCapacityExceeded,
-    RunStopped,
-    SessionRunConflict,
-)
+from software_recommend_system.execution_control import RunStartRejected, RunStopped
 from software_recommend_system.logging_utils import error_fields, log_event, log_exception
 from software_recommend_system.observability import traceable
 
@@ -34,6 +30,7 @@ from ..stream_utils import (
     _iter_custom_events,
     _iter_update_nodes,
     _merge_stream_updates,
+    _run_start_error_frame,
     _sse,
     _to_stream_mode_chunk,
     run_agent_async,
@@ -244,14 +241,13 @@ async def execute_recommend_turn(
             stop_reason=exc.stop_reason,
             elapsed_ms=exc.elapsed_ms,
         )
-    except (RunCapacityExceeded, SessionRunConflict) as exc:
-        stop_reason = "capacity_exceeded" if isinstance(exc, RunCapacityExceeded) else "session_conflict"
+    except RunStartRejected as exc:
         return RecommendationResponse(
             status="failed",
             final_answer="Request could not be started. Please retry shortly.",
             candidates=[],
             session_id=session_id,
-            stop_reason=stop_reason,
+            stop_reason=exc.stop_reason,
         )
     except HTTPException:
         raise
@@ -378,9 +374,8 @@ async def stream_recommend_turn(
                 "message": f"Request stopped: {exc.stop_reason}.",
             },
         )
-    except (RunCapacityExceeded, SessionRunConflict) as exc:
-        reason = "capacity_exceeded" if isinstance(exc, RunCapacityExceeded) else "session_conflict"
-        yield _sse("error", {"session_id": session_id, "stop_reason": reason, "message": "Request could not start."})
+    except RunStartRejected as exc:
+        yield _run_start_error_frame(session_id, exc)
     except HTTPException as exc:
         yield _sse("error", {"session_id": session_id, "status_code": exc.status_code, "message": str(exc.detail)})
     except Exception:
