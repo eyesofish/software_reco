@@ -76,5 +76,6 @@ export const Container = styled.div<{ $isMobile : boolean }>`
   display: flex;
   flex-direction: column;
   height: 100%;
-  min-width: ${({ $isMobile }) => $isMobile ? '100vw' : '20%'};
+  flex: 0 0 ${({ $isMobile }) => $isMobile ? '100vw' : '20%'};
+  min-width: 0;
 `
