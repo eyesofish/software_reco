@@ -20,7 +20,7 @@ from app.api.v1.models import (
 )
 from app.core.config import settings
 from software_recommend_system.document_schema import Document
-from software_recommend_system.execution_control import RunStopped
+from software_recommend_system.execution_control import RunStartRejected, RunStopped
 from software_recommend_system.image_embedder import ImageEmbeddingError
 from software_recommend_system.logging_utils import log_exception
 from software_recommend_system.multimodal import (
@@ -75,6 +75,7 @@ from .stream_utils import (
     _iter_custom_events,
     _iter_update_nodes,
     _merge_stream_updates,
+    _run_start_error_frame,
     _sse,
     _to_stream_mode_chunk,
     run_agent_stream_async,
@@ -543,6 +544,8 @@ async def stream_software_recommendation(request_data: RecommendationRequest):
                     "message": f"Request stopped: {exc.stop_reason}.",
                 },
             )
+        except RunStartRejected as exc:
+            yield _run_start_error_frame(session_id, exc)
         except (MultimodalInputError, VisionProcessingError) as exc:
             logger.warning(
                 "RECOMMEND_STREAM_MULTIMODAL_FAILED session_id=%s error_type=%s",

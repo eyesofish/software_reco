@@ -22,6 +22,8 @@ from app.api.v1.models import (
     RecommendationRequest,
 )
 from app.api.v1.stream_utils import _execution_budget, run_agent_async
+from evaluation.performance_metrics import SSEParser
+from software_recommend_system import execution_control
 from software_recommend_system.intent_routing import RoutingResolution, RoutingSnapshot
 
 
@@ -253,6 +255,43 @@ async def test_double_stream_release_cannot_unlock_another_resume():
     api.release_resume(lease)
     assert raw.locked()
     raw.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True], ids=["initial", "resume"])
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        (execution_control.RunCapacityExceeded, "capacity_exceeded"),
+        (execution_control.SessionRunConflict, "session_conflict"),
+    ],
+)
+async def test_stream_rejects_run_with_specific_terminal_error(monkeypatch, tmp_path, resume, failure, reason):
+    from app.api.v1 import routes
+
+    session = "rejected-run"
+    graph = graph_with_pause({"decide": 0, "pause": 0, "finish": 0}, first="confirmation")
+    monkeypatch.setattr(routes, "AGENT", graph)
+    if resume:
+        await run_agent_async(graph, {"timeout_budget": 5}, config={"configurable": {"thread_id": session}})
+        response = await routes.confirm_software_recommendation_stream(RecommendationConfirmRequest(session_id=session))
+        expected_events = ["resume_accepted", "meta", "error"]
+    else:
+        monkeypatch.setattr(routes.settings, "SESSION_STATE_FILE", str(tmp_path / "sessions.json"))
+        monkeypatch.setattr(routes.settings, "SESSION_STATE_DB", str(tmp_path / "sessions.sqlite3"))
+        monkeypatch.setattr(routes.settings, "KB_MANIFEST_PATH", str(tmp_path / "manifest.sqlite3"))
+        monkeypatch.setattr(routes.settings, "FEATURE_LAYERED_MEMORY", False)
+        response = await routes.stream_software_recommendation(
+            RecommendationRequest(session_id=session, query="Recommend a database", routing_prechecked=True)
+        )
+        expected_events = ["meta", "error"]
+
+    monkeypatch.setattr(execution_control, "_begin_run", Mock(side_effect=failure))
+    body = "".join([frame async for frame in response.body_iterator])
+    events = SSEParser().feed(body.encode(), final=True)
+    assert [event for event, _ in events] == expected_events
+    assert events[-1][1]["stop_reason"] == reason
+    assert events[-1][1]["session_id"] == session
 
 
 @pytest.mark.asyncio

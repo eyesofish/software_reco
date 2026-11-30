@@ -44,12 +44,16 @@ class RunStopped(Exception):
         super().__init__(f"Agent run {reason} (run_id={self.run_id})")
 
 
-class RunCapacityExceeded(Exception):
-    pass
+class RunStartRejected(Exception):
+    stop_reason: str
 
 
-class SessionRunConflict(Exception):
-    pass
+class RunCapacityExceeded(RunStartRejected):
+    stop_reason = "capacity_exceeded"
+
+
+class SessionRunConflict(RunStartRejected):
+    stop_reason = "session_conflict"
 
 
 @dataclass
