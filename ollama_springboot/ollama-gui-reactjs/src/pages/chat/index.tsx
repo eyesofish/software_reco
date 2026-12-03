@@ -68,7 +68,7 @@ export default function Chat () {
             busy={loading}
             clarification={pendingInput}
             language={language}
-            onCancel={() => { void handleCancelWaiting() }}
+            onCancel={handleCancelWaiting}
             onSubmit={handleInputSubmit}
           />}
 
@@ -99,7 +99,7 @@ export default function Chat () {
             textAreaRef={textAreaRef}
             routingMode={routingMode}
             onRoutingModeChange={setRoutingMode}
-            disabled={loading || Boolean(routingClarification) || taskStatus === 'PENDING_INPUT' || taskStatus === 'PENDING_CONFIRM'}
+            disabled={loading || Boolean(routingClarification) || taskStatus === 'PENDING_INPUT' || taskStatus === 'PENDING_CONFIRM' || taskStatus === 'CONFIRM_UNKNOWN'}
           />
         </ColumnContainer>
       </RowContainer>

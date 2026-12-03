@@ -475,16 +475,15 @@ export async function streamChatRequester (
     if (event.type === 'meta' && event.replayed) runningReplay = event.task_id
     onEvent(event)
   }, signal, requestId)
-  if (!runningReplay) return
+  if (runningReplay) onEvent(await waitForTaskEvent(modelUrl, runningReplay, signal))
+}
 
-  const url = `${resolveApiBase(modelUrl)}/api/v1/tasks/${encodeURIComponent(runningReplay)}`
+export async function waitForTaskEvent (modelUrl : string, taskId : string, signal ?: AbortSignal) : Promise<ChatStreamEvent> {
+  const url = `${resolveApiBase(modelUrl)}/api/v1/tasks/${encodeURIComponent(taskId)}`
   while (true) {
     const task = await requestJson<RecommendTaskStateResponse>(url, { signal })
     const event = settledTaskEvent(task)
-    if (event) {
-      onEvent(event)
-      return
-    }
+    if (event) return event
     await waitForTaskPoll(signal)
   }
 }

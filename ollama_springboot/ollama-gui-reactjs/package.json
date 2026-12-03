@@ -9,6 +9,7 @@
     "start": "craco start",
     "build": "craco build",
     "test": "craco test",
+    "test:ui": "python e2e/chat_smoke.py",
     "eject": "craco eject",
     "predeploy": "yarn build",
     "deploy": "gh-pages -d build"

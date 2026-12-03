@@ -1,3 +1,9 @@
+.userMessage,
+.assistantMessage,
+.hitlPanel {
+  overflow-wrap: anywhere;
+}
+
 .assistantMessage {
   margin-bottom: 12px;
   white-space: normal;

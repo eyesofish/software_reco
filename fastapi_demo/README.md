@@ -39,7 +39,7 @@ complete copy. It does not regenerate embeddings. ES failures degrade the keywor
 channel; they do not block the application or discard Chroma writes. Recovery
 uses startup or manual synchronization, rather than a background retry queue.
 
-Load the service credentials described in the [authentication setup](../README.md#user-authentication-spring-boot), then start the recommendation API from this directory. The local command uses `SERVER_HOST` and `SERVER_PORT` from the application settings.
+Load the service credentials described in the [authentication setup](../docs/runbook.md#user-authentication-spring-boot), then start the recommendation API from this directory. The local command uses `SERVER_HOST` and `SERVER_PORT` from the application settings.
 
 ```bash
 python -m app.main

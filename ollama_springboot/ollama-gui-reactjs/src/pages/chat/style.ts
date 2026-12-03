@@ -12,6 +12,12 @@ export const ComposerRow = styled.div`
   display: flex;
   gap: 8px;
   width: 100%;
+
+  button:disabled {
+    background-color: var(--color-hitl-button-disabled);
+    box-shadow: none;
+    cursor: not-allowed;
+  }
 `
 
 export const AttachButton = styled.button`
@@ -91,6 +97,6 @@ export const Talk = styled.div`
   margin-bottom: 16px;
   overflow-y: auto;
   padding-right: 8px;
-  text-align: justify;
+  text-align: start;
   width: 100%;
 `

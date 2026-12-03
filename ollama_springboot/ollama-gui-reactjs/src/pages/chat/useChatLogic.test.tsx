@@ -1,14 +1,15 @@
 import '@testing-library/jest-dom'
 import { webcrypto } from 'crypto'
 import { TextEncoder } from 'util'
-import { act, render, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
-import { ChatStreamEvent, ImageAttachment } from '~/entities/messages'
+import { ChatStreamEvent, ImageAttachment, RecommendTaskStateResponse } from '~/entities/messages'
 import { disChats, useChats } from '~/stores/chats'
 import { loadChats } from '~/stores/chats/actions'
 import { setSession } from '~/services/auth'
 import * as requester from '~/services/requester'
 import useChatLogic from './useChatLogic'
+import ConfirmationPanel from './components/ConfirmationPanel'
 
 jest.mock('~/services/requester', () => ({
   ...jest.requireActual('~/services/requester'),
@@ -25,7 +26,11 @@ const image : ImageAttachment = { name: 'chart.png', media_type: 'image/png', da
 function Harness () {
   logic = useChatLogic()
   storedChats = useChats('chats')
-  return <textarea ref={logic.textAreaRef} />
+  return <>
+    <textarea ref={logic.textAreaRef} />
+    <ConfirmationPanel taskStatus={logic.taskStatus} taskId={logic.taskId} subQuestions={logic.subQuestions}
+      isConfirming={logic.taskStatus === 'CONFIRMING'} onConfirm={logic.handleConfirmClicked} />
+  </>
 }
 
 function mount () {
@@ -145,6 +150,102 @@ test('reload restores waiting input from server task state', async () => {
   expect(logic.loading).toBe(false)
 })
 
+test('two confirm actions in the same tick resume the displayed task only once', async () => {
+  const questions = ['Which operating system?', 'Which editor?']
+  ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValueOnce([
+    { task_id: 'task-confirm', status: 'PENDING_CONFIRM', sub_questions: questions }
+  ])
+  let finish!: () => void
+  const upstream = new Promise<void>(resolve => { finish = resolve })
+  const confirm = requester.streamChatConfirmRequester as jest.Mock
+  confirm.mockImplementationOnce(async (_url, _body, emit) => {
+    await upstream
+    readyEvents(emit, 'old', 'task-confirm')
+  })
+  mount()
+  await waitFor(() => expect(logic.taskStatus).toBe('PENDING_CONFIRM'))
+
+  let first!: Promise<void>
+  act(() => {
+    first = logic.handleConfirmClicked()
+    void logic.handleConfirmClicked()
+  })
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(confirm.mock.calls[0][1]).toMatchObject({
+    task_id: 'task-confirm', conversation_id: 'old', action: 'confirm', sub_questions: questions
+  })
+  expect(requester.streamChatRequester).not.toHaveBeenCalled()
+  expect(logic.loading).toBe(true)
+
+  await act(async () => { finish(); await first })
+  expect(logic.taskId).toBe('task-confirm')
+  expect(logic.taskStatus).toBe('DONE')
+  expect(logic.loading).toBe(false)
+  expect(storedChats[0].filter(message => message.role === 'assistant')).toHaveLength(1)
+})
+
+describe('confirmation recovery', () => {
+  const originalFetch = global.fetch
+  const waiting = { task_id: 'confirm-7', conversation_id: 'old', status: 'PENDING_CONFIRM', sub_questions: ['Original question'] }
+  const response = (task: RecommendTaskStateResponse) => ({ ok: true, json: async () => task })
+
+  async function mountWaitingTask () {
+    ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValueOnce([waiting])
+    mount()
+    await waitFor(() => expect(logic.taskStatus).toBe('PENDING_CONFIRM'))
+  }
+
+  afterEach(() => { global.fetch = originalFetch })
+
+  test('losing the first frame restores the original task with the questions from the server', async () => {
+    const confirm = requester.streamChatConfirmRequester as jest.Mock
+    confirm.mockRejectedValueOnce(new Error('Connection lost'))
+    global.fetch = jest.fn().mockResolvedValueOnce(response({ ...waiting, sub_questions: ['Server question'] }))
+    await mountWaitingTask()
+    await act(async () => { await logic.handleConfirmClicked() })
+    expect(logic.taskStatus).toBe('PENDING_CONFIRM')
+    expect(logic.taskId).toBe('confirm-7')
+    expect(logic.subQuestions).toEqual(['Server question'])
+    expect(screen.getByRole('button', { name: 'Confirm and Continue' })).toBeEnabled()
+    expect(screen.getByText('Server question')).toBeVisible()
+    expect((fetch as jest.Mock).mock.calls.map(([url]) => url)).toEqual(['http://localhost:8080/api/v1/tasks/confirm-7'])
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  test('EOF after partial output displays the stored final answer exactly once', async () => {
+    const confirm = requester.streamChatConfirmRequester as jest.Mock
+    confirm.mockImplementationOnce(async (_url, _body, emit) => {
+      emit({ type: 'token', task_id: 'confirm-7', conversation_id: 'old', delta: 'Part' })
+    })
+    global.fetch = jest.fn().mockResolvedValueOnce(response({ ...waiting, status: 'DONE', final_result: 'Full answer' }))
+    await mountWaitingTask()
+    await act(async () => { await logic.handleConfirmClicked() })
+    expect(logic.taskStatus).toBe('DONE')
+    expect(logic.messages.filter(message => message.role === 'assistant').map(message => message.content)).toEqual(['Full answer'])
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  test('a failed status lookup can be retried without sending a second confirmation', async () => {
+    const confirm = requester.streamChatConfirmRequester as jest.Mock
+    confirm.mockImplementationOnce(async (_url, _body, emit) => {
+      emit({ type: 'token', task_id: 'confirm-7', conversation_id: 'old', delta: 'Part' })
+      throw new Error('Offline')
+    })
+    global.fetch = jest.fn().mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValueOnce(response({ ...waiting, status: 'DONE', final_result: 'Already confirmed' }))
+    await mountWaitingTask()
+    await act(async () => { await logic.handleConfirmClicked() })
+    expect(logic.taskStatus).toBe('CONFIRM_UNKNOWN')
+    expect(logic.loading).toBe(false)
+    expect(screen.queryByRole('button', { name: 'Confirm and Continue' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Check confirmation status' }))
+    await waitFor(() => expect(logic.taskStatus).toBe('DONE'))
+    expect(logic.messages.filter(message => message.role === 'assistant').map(message => message.content)).toEqual(['Already confirmed'])
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(global.fetch).toHaveBeenCalledTimes(2)
+  })
+})
+
 test('a failed resume keeps the waiting task available for retry or cancellation', async () => {
   ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValue([{ task_id: 'task-2', status: 'PENDING_INPUT', pending_input: { clarification_id: 'input-2', prompt: 'More detail' } }])
   ;(requester.streamClarifyRequester as jest.Mock).mockRejectedValue(new Error('Network unavailable'))
@@ -222,4 +323,36 @@ test('failure after resume acceptance does not offer to replay consumed clarific
   expect(logic.taskStatus).toBe('ERROR')
   expect(logic.pendingInput).toBeUndefined()
   expect(storedChats[0].filter((message) => message.role === 'user' && message.content === 'Linux')).toHaveLength(1)
+})
+
+test('a pending cancellation excludes another cancel and clarification, then allows retry after failure', async () => {
+  const pendingInput = { clarification_id: 'platform', prompt: 'Which platform?' }
+  ;(requester.listConversationTasksRequester as jest.Mock).mockResolvedValueOnce([
+    { task_id: 'task-2', status: 'PENDING_INPUT', pending_input: pendingInput }
+  ])
+  let failCancel!: (error: Error) => void
+  const cancel = requester.cancelWaitingTaskRequester as jest.Mock
+  cancel.mockImplementationOnce(() => new Promise((_resolve, reject) => { failCancel = reject }))
+    .mockResolvedValueOnce({ task_id: 'task-2', status: 'CANCELLED' })
+  mount()
+  await waitFor(() => expect(logic.pendingInput?.clarification_id).toBe('platform'))
+
+  await act(async () => {
+    const first = logic.handleCancelWaiting()
+    const repeated = logic.handleCancelWaiting()
+    const competing = logic.handleInputSubmit('Linux')
+    failCancel(new Error('Network unavailable'))
+    await Promise.all([first, repeated, competing])
+  })
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(requester.streamClarifyRequester).not.toHaveBeenCalled()
+  expect(logic.taskStatus).toBe('PENDING_INPUT')
+  expect(logic.pendingInput).toMatchObject(pendingInput)
+  expect(logic.error).toBe('Network unavailable')
+
+  await act(async () => { await logic.handleCancelWaiting() })
+  expect(cancel).toHaveBeenCalledTimes(2)
+  expect(cancel).toHaveBeenLastCalledWith('http://localhost:8080', 'task-2')
+  expect(logic.taskStatus).toBe('CANCELLED')
+  expect(logic.pendingInput).toBeUndefined()
 })
