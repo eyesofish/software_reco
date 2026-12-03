@@ -7,6 +7,11 @@ import java.util.List;
 import java.util.Map;
 
 public class RecommendTaskStateResponse {
+    @JsonProperty("wait_id")
+    private String waitId;
+    public String getWaitId() { return waitId; }
+    public void setWaitId(String value) { waitId = value; }
+
     @JsonProperty("pending_input")
     private Map<String, Object> pendingInput;
     private Map<String, Object> clarification;
@@ -14,6 +19,11 @@ public class RecommendTaskStateResponse {
     public void setPendingInput(Map<String, Object> value) { pendingInput = value; }
     public Map<String, Object> getClarification() { return clarification; }
     public void setClarification(Map<String, Object> value) { clarification = value; }
+
+    @JsonProperty("cancel_pending")
+    private boolean cancelPending;
+    public boolean isCancelPending() { return cancelPending; }
+    public void setCancelPending(boolean value) { cancelPending = value; }
 
     @JsonProperty("task_id")
     private String taskId;

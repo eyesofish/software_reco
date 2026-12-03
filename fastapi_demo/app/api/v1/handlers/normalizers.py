@@ -411,6 +411,7 @@ async def _iter_awaiting_confirmation_sse(
     session_id: str,
     sub_questions: list[str],
     *,
+    wait_id: str,
     delay_seconds: float = 0.12,
 ) -> AsyncIterator[str]:
     """Emit awaiting_confirmation incrementally so sub-questions render progressively."""
@@ -424,6 +425,7 @@ async def _iter_awaiting_confirmation_sse(
             {
                 "session_id": session_id,
                 "sub_questions": normalized[:idx],
+                "wait_id": wait_id,
             },
         )
         if idx < len(normalized) and delay_seconds > 0:

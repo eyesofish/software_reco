@@ -162,6 +162,8 @@ public class ChatSubmissionService {
         data.put("conversation_id", task.getConversationId());
         data.put("session_id", task.getConversationId());
         data.put("replayed", true);
+        if (task.getWaitId() != null) data.put("wait_id", task.getWaitId());
+        if (task.isCancelPending()) data.put("cancel_pending", true);
         String event = switch (task.getStatus()) {
             case "GENERATING", "CONFIRMED" -> {
                 data.put("status", task.getStatus());

@@ -234,6 +234,7 @@ public class ChatController {
                 taskOutcome.retrievedImages()
         );
         response.setPendingInput(taskState.getPendingInput());
+        response.setWaitId(taskState.getWaitId());
         return response;
     }
 
@@ -536,10 +537,12 @@ public class ChatController {
                 case "PENDING_CONFIRM" -> {
                     committedType = "awaiting_confirmation";
                     result.put("sub_questions", state.getSubQuestions());
+                    result.put("wait_id", state.getWaitId());
                 }
                 case "PENDING_INPUT" -> {
                     committedType = "awaiting_input";
                     result.put("pending_input", state.getPendingInput());
+                    result.put("wait_id", state.getWaitId());
                 }
                 case "FAILED", "CANCELLED", "EXPIRED" -> {
                     committedType = "error";
@@ -950,6 +953,8 @@ public class ChatController {
         normalized.put("task_id", taskId);
         normalized.put("conversation_id", resolvedConversationId);
         normalized.put("session_id", resolvedSessionId);
+        if ("awaiting_confirmation".equals(eventType) && source.get("wait_id") != null)
+            normalized.put("wait_id", source.get("wait_id"));
 
         switch (eventType) {
             case "meta" -> normalized.put(

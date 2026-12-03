@@ -12,6 +12,20 @@ For an unbound target, Jev accepts a decision at probability >=0.90. Probability
 
 The UI defaults to the current conversation. Auto attribution is optional. Attribution clarification occurs before persistence. Execution clarification is a separate `PENDING_INPUT` task state and resumes the same checkpoint through `/api/v1/recommend/clarify/stream`; `/api/v1/recommend/tasks/{taskId}/cancel` cancels a waiting task. A conversation cannot start another task while its current task is waiting.
 
+### Waiting-task cancellation
+
+When a user cancels a waiting task, the form shows **Cancelling** until Spring confirms the result. Sending a new message in the same conversation becomes available after confirmation. If the reply is lost, Spring retries in the background even after the user closes the page. Reopening the conversation restores the pending operation.
+
+| Caller | Operation | Contract |
+| --- | --- | --- |
+| Browser → Spring | `POST /api/v1/recommend/tasks/{taskId}/cancel` with `{"wait_id":"…"}` | A 200 response identifies the cancelled task and wait. A 503 with `code=cancel_pending` and `Retry-After` means Spring registered the request and will retry. A 409 signals a conflict with the requested wait. |
+| Browser → Spring | `GET /api/v1/tasks/{taskId}` | Match `task_id` and `wait_id`. While `cancel_pending` is true, keep the waiting form open. The committed terminal status is `CANCELLED`. |
+| Spring → FastAPI | `POST /api/v1/recommend/cancel` with `session_id`, `wait_id` and the available `clarification_id` | Replaying the same wait returns the original `CANCELLED`, `session_id` and `wait_id`. A temporary busy response can be retried. A different wait returns a stale-wait conflict. |
+
+Deploy FastAPI before Spring, then deploy the browser client. Existing input waits use their stored clarification ID. Older confirmation waits without a verifiable identity continue to support confirmation. Cancellation of an unverifiable wait reports a conflict.
+
+A successful Agent receipt requires a durable checkpoint. If SQLite is unavailable, the Agent has fallen back to memory, or it cannot read the requested checkpoint, it returns 503. Restore the Agent's checkpoint volume so that Spring can finish pending cancellations. A different identifiable waiting round yields 409.
+
 ## Bounded dynamic execution
 
 Set `DYNAMIC_ROUTING_ENABLE=true` only for the admitted live candidate cohort. Decision nodes checkpoint before interrupt nodes. Jev selects only an allowed step after planning or evidence assessment: retrieve, refine, answer, or clarify. The graph restricts answering to adequate evidence except at a hard limit, where the response explicitly marks incomplete evidence. Fact QA goes directly to answering; comparison and analysis can generate candidates.

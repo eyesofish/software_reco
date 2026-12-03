@@ -16,6 +16,7 @@ import {
   RoutingOption,
   ImageAttachment,
   Message,
+  RecommendTaskStateResponse,
   RetrievedImage,
 } from '~/entities/messages'
 import createAssistantMessage from '~/services/createAssistantMessage'
@@ -28,6 +29,8 @@ import { addMessage, updateMessageContent } from '~/stores/chats/actions'
 import { useConfig } from '~/stores/config'
 import {
   cancelWaitingTaskRequester,
+  getTaskRequester,
+  HttpRequestError,
   listConversationTasksRequester,
   normalizeClarification,
   streamClarifyRequester,
@@ -49,6 +52,8 @@ export type TaskStatus =
   | 'INCOMPLETE'
   | 'ERROR'
 
+type CancellationPhase = 'sending' | 'checking'
+
 export interface ChatState {
   currentChatId : number|null,
   conversationId ?: string,
@@ -59,6 +64,8 @@ export interface ChatState {
   loading : boolean,
   error ?: string,
   pendingInput ?: Clarification,
+  waitId ?: string,
+  cancellation ?: CancellationPhase,
   nextStep ?: string
 }
 
@@ -71,6 +78,8 @@ interface ConversationTaskSnapshot {
   loading : boolean,
   error ?: string,
   pendingInput ?: Clarification,
+  waitId ?: string,
+  cancellation ?: CancellationPhase,
   nextStep ?: string
 }
 
@@ -90,6 +99,8 @@ interface UseChatLogicResult {
   routingMode : RoutingMode,
   routingClarification : Clarification|undefined,
   pendingInput : Clarification|undefined,
+  cancellation : CancellationPhase|undefined,
+  waitId : string|undefined,
   nextStep : string,
   setRoutingMode : (mode : RoutingMode) => void,
   handleRoutingChoice : (option : RoutingOption|undefined, answer : string) => Promise<void>,
@@ -226,6 +237,25 @@ function createEmptySnapshot (conversationId : string) : ConversationTaskSnapsho
   }
 }
 
+function snapshotFromTask (conversationId : string, task : RecommendTaskStateResponse) : ConversationTaskSnapshot {
+  const statuses : Record<string, TaskStatus> = {
+    PENDING_INPUT: 'PENDING_INPUT', PENDING_CONFIRM: 'PENDING_CONFIRM', GENERATING: 'GENERATING',
+    CONFIRMED: 'GENERATING', DONE: 'DONE', CANCELLED: 'CANCELLED'
+  }
+  const input = task.pending_input ?? task.pendingInput
+  return {
+    ...createEmptySnapshot(conversationId),
+    activeTaskId: task.task_id || task.taskId,
+    taskStatus: statuses[String(task.status).toUpperCase()] ?? 'INCOMPLETE',
+    waitId: task.wait_id || input?.clarification_id,
+    cancellation: task.cancel_pending ? 'checking' : undefined,
+    subQuestions: normalizeSubQuestions(task.sub_questions ?? task.subQuestions ?? task.pending_sub_questions),
+    pendingInput: input ? normalizeClarification(input, 'execution') : undefined,
+    finalResult: task.final_result || task.finalResult || '',
+    error: task.error_message || task.errorMessage
+  }
+}
+
 function readConversationIdsStorage () : string[] {
   try {
     const raw = localStorage.getItem(userStorageKey(CHAT_CONVERSATION_IDS_STORAGE_KEY) || 'reco:no-session')
@@ -328,6 +358,8 @@ export default function useChatLogic () : UseChatLogicResult {
       loading: snapshot.loading,
       error: snapshot.error,
       pendingInput: snapshot.pendingInput,
+      waitId: snapshot.waitId,
+      cancellation: snapshot.cancellation,
       nextStep: snapshot.nextStep
     }))
   }, [])
@@ -487,7 +519,8 @@ export default function useChatLogic () : UseChatLogicResult {
         }
         if (event.type === 'awaiting_confirmation') {
           terminal = true
-          update({ loading: false, taskStatus: 'PENDING_CONFIRM', subQuestions: normalizeSubQuestions(event.sub_questions), pendingInput: undefined })
+          update({ loading: false, taskStatus: 'PENDING_CONFIRM', subQuestions: normalizeSubQuestions(event.sub_questions), pendingInput: undefined,
+            waitId: event.wait_id, cancellation: event.cancel_pending ? 'checking' : undefined })
           clearTurn()
           return
         }
@@ -496,7 +529,8 @@ export default function useChatLogic () : UseChatLogicResult {
           if (!taskId || !event.pending_input.clarification_id) {
             update({ loading: false, taskStatus: 'ERROR', error: 'The request for more information is missing its task identifier.' })
           } else {
-            update({ loading: false, taskStatus: 'PENDING_INPUT', pendingInput: event.pending_input, subQuestions: [] })
+            update({ loading: false, taskStatus: 'PENDING_INPUT', pendingInput: event.pending_input, subQuestions: [],
+              waitId: event.wait_id || event.pending_input.clarification_id, cancellation: event.cancel_pending ? 'checking' : undefined })
           }
           clearTurn()
           return
@@ -562,7 +596,7 @@ export default function useChatLogic () : UseChatLogicResult {
   const handleConfirmClicked = useCallback(async () => {
     const conversationId = activeConversationIdRef.current
     const snapshot = conversationId ? conversationSnapshotsRef.current[conversationId] : undefined
-    if (!conversationId || !snapshot?.activeTaskId || snapshot.taskStatus !== 'PENDING_CONFIRM') return
+    if (!conversationId || !snapshot?.activeTaskId || snapshot.cancellation || snapshot.taskStatus !== 'PENDING_CONFIRM') return
     await runStream((onEvent, signal) => streamChatConfirmRequester(modelUrl, {
       model: modelName, task_id: snapshot.activeTaskId, session_id: snapshot.activeTaskId,
       conversation_id: conversationId, action: 'confirm', sub_questions: snapshot.subQuestions, comment: 'confirm'
@@ -612,7 +646,7 @@ export default function useChatLogic () : UseChatLogicResult {
     const snapshot = conversationId ? conversationSnapshotsRef.current[conversationId] : undefined
     const pending = snapshot?.pendingInput
     const taskId = snapshot?.activeTaskId
-    if (!conversationId || !taskId || !pending?.clarification_id || !answer.trim() || streamAbortControllerRef.current) return
+    if (!conversationId || !taskId || !pending?.clarification_id || snapshot?.cancellation || !answer.trim() || streamAbortControllerRef.current) return
     if (answer.length > 4000) {
       setSnapshotPatch(conversationId, { error: 'Please limit the clarification to 4000 characters.' })
       return
@@ -627,17 +661,71 @@ export default function useChatLogic () : UseChatLogicResult {
     }, onEvent, signal), turn, conversationId, taskId)
   }, [modelUrl, runStream, setSnapshotPatch])
 
+  const { cancellation, conversationId, taskId, waitId } = chatState
   const handleCancelWaiting = useCallback(async () => {
-    const conversationId = activeConversationIdRef.current
     const snapshot = conversationId ? conversationSnapshotsRef.current[conversationId] : undefined
-    if (!conversationId || !snapshot?.activeTaskId || streamAbortControllerRef.current) return
-    try {
-      await cancelWaitingTaskRequester(modelUrl, snapshot.activeTaskId)
-      setSnapshotPatch(conversationId, { loading: false, taskStatus: 'CANCELLED', pendingInput: undefined, subQuestions: [], error: undefined })
-    } catch (error) {
-      setSnapshotPatch(conversationId, { error: toErrorMessage(error) })
+    if (!conversationId || !taskId || !waitId || activeConversationIdRef.current !== conversationId ||
+      !snapshot || snapshot.activeTaskId !== taskId || snapshot.waitId !== waitId ||
+      snapshot.cancellation === 'sending' || streamAbortControllerRef.current ||
+      !['PENDING_INPUT', 'PENDING_CONFIRM'].includes(snapshot.taskStatus)) return
+    setSnapshotPatch(conversationId, { cancellation: 'sending', error: undefined })
+    const stillSending = () => {
+      const current = conversationSnapshotsRef.current[conversationId]
+      return current?.activeTaskId === taskId && current.waitId === waitId && current.cancellation === 'sending'
     }
-  }, [modelUrl, setSnapshotPatch])
+    try {
+      const task = await cancelWaitingTaskRequester(modelUrl, taskId, waitId)
+      if (!stillSending()) return
+      if ((task.task_id || task.taskId) === taskId && task.wait_id === waitId && task.status === 'CANCELLED') {
+        applySnapshot(snapshotFromTask(conversationId, task))
+      } else {
+        setSnapshotPatch(conversationId, { cancellation: 'checking' })
+      }
+    } catch (error) {
+      if (!stillSending()) return
+      setSnapshotPatch(conversationId, { cancellation: 'checking', error: error instanceof HttpRequestError && error.code === 'cancel_pending'
+        ? undefined : toErrorMessage(error) })
+    }
+  }, [conversationId, taskId, waitId, applySnapshot, modelUrl, setSnapshotPatch])
+
+  useEffect(() => {
+    if (cancellation !== 'checking' || !conversationId || !taskId || !waitId) return
+    const controller = new AbortController()
+    let timer : ReturnType<typeof setTimeout>
+    let interval = 1000
+    const stillChecking = () => {
+      const current = conversationSnapshotsRef.current[conversationId]
+      return !controller.signal.aborted && current?.activeTaskId === taskId &&
+        current.waitId === waitId && current.cancellation === 'checking'
+    }
+    const poll = async () => {
+      try {
+        const task = await getTaskRequester(modelUrl, taskId, controller.signal)
+        if (!stillChecking()) return
+        if ((task.task_id || task.taskId) !== taskId || (task.status === 'CANCELLED' && task.wait_id !== waitId)) {
+          setSnapshotPatch(conversationId, { cancellation: undefined, error: 'Could not verify the cancellation for this wait.' })
+          return
+        }
+        if (!task.cancel_pending || task.wait_id !== waitId) {
+          const current = conversationSnapshotsRef.current[conversationId]
+          const next = snapshotFromTask(conversationId, task)
+          if (next.waitId === waitId && next.taskStatus === current.taskStatus) next.error ??= current.error
+          applySnapshot(next)
+          return
+        }
+      } catch (error) {
+        if (!stillChecking()) return
+        if (error instanceof HttpRequestError && [401, 403, 404].includes(error.status)) {
+          setSnapshotPatch(conversationId, { cancellation: undefined, error: toErrorMessage(error) })
+          return
+        }
+      }
+      timer = setTimeout(poll, interval)
+      interval = Math.min(interval * 2, 8000)
+    }
+    void poll()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [cancellation, conversationId, taskId, waitId, applySnapshot, modelUrl, setSnapshotPatch])
 
   const handleDeleteChat = useCallback((chatId : number) => {
     const ids = readConversationIdsStorage()
@@ -689,20 +777,7 @@ export default function useChatLogic () : UseChatLogicResult {
     const controller = new AbortController()
     void listConversationTasksRequester(modelUrl, conversationId, controller.signal).then((tasks) => {
       if (controller.signal.aborted || conversationSnapshotsRef.current[conversationId] || !tasks.length) return
-      const task = tasks[0]
-      const rawStatus = String(task.status).toUpperCase()
-      const status : TaskStatus = rawStatus === 'PENDING_INPUT' ? 'PENDING_INPUT'
-        : rawStatus === 'PENDING_CONFIRM' ? 'PENDING_CONFIRM'
-          : rawStatus === 'GENERATING' || rawStatus === 'CONFIRMED' ? 'GENERATING'
-            : rawStatus === 'DONE' ? 'DONE' : rawStatus === 'CANCELLED' ? 'CANCELLED' : 'INCOMPLETE'
-      applySnapshot({
-        ...createEmptySnapshot(conversationId),
-        activeTaskId: task.task_id || task.taskId, taskStatus: status,
-        subQuestions: normalizeSubQuestions(task.sub_questions ?? task.subQuestions ?? task.pending_sub_questions),
-        pendingInput: task.pending_input || task.pendingInput ? normalizeClarification(task.pending_input ?? task.pendingInput, 'execution') : undefined,
-        finalResult: task.final_result || task.finalResult || '',
-        error: task.error_message || task.errorMessage
-      })
+      applySnapshot(snapshotFromTask(conversationId, tasks[0]))
     }).catch(() => { /* Existing local history stays usable if refresh fails. */ })
     return () => controller.abort()
   }, [chat, applySnapshot, clearTurn, modelUrl, navigate, stopActiveStream])
@@ -721,7 +796,7 @@ export default function useChatLogic () : UseChatLogicResult {
     taskId: chatState.taskId, taskStatus: chatState.taskStatus, subQuestions: chatState.subQuestions,
     finalResult: chatState.finalResult, loading: chatState.loading, error: chatState.error,
     pendingImages, apiBaseUrl: resolveApiBase(modelUrl), routingMode, setRoutingMode,
-    routingClarification, pendingInput: chatState.pendingInput, nextStep: chatState.nextStep || '',
+    routingClarification, pendingInput: chatState.pendingInput, nextStep: chatState.nextStep || '', waitId, cancellation,
     handleDeleteChat, requestHandler, handleConfirmClicked, handleRoutingChoice,
     handleRoutingDismiss: restoreTurn, handleInputSubmit, handleCancelWaiting,
     handleImagesSelected: (images) => setPendingImages((current) => [...current, ...images].slice(0, 4)),

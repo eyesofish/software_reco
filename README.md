@@ -400,6 +400,8 @@ HTTP 409 if that key is reused with a different payload. A running replay
 includes its task ID for polling `GET /api/v1/tasks/{taskId}`. Old clients can
 still send requests without the header. Those submissions have no retry guarantee.
 
+When you cancel a task waiting for input or confirmation, the chat shows **Cancelling** until the server confirms. You can close the page during a connection failure. Spring continues retrying and the conversation accepts a new message once cancellation completes. See the [waiting-task API contract](fastapi_demo/evaluation/ROUTING.md#waiting-task-cancellation).
+
 **Upgrading an existing Compose deployment.** The old Spring database lived
 inside its JVM. Export any history you need from the running instance before
 replacing it. An instance that already exited has no H2 data volume to restore.

@@ -31,6 +31,8 @@ export default function Chat () {
     setRoutingMode,
     routingClarification,
     pendingInput,
+    cancellation,
+    waitId,
     nextStep,
     handleRoutingChoice,
     handleRoutingDismiss,
@@ -54,6 +56,7 @@ export default function Chat () {
           { (loading || showConfirming) && <Loading src={LOADING} /> }
           { hasTalk ? <MessageList apiBaseUrl={apiBaseUrl} messages={messages} /> : <About /> }
           {nextStep && <p aria-live='polite' className='systemMessage'>{routeProgress(nextStep, language)}</p>}
+          {cancellation && <p role='status' className='systemMessage'>{language === 'zh' ? '取消处理中…' : 'Cancelling…'}</p>}
 
           {routingClarification && <ClarificationPanel
             key={routingClarification.clarification_id}
@@ -65,7 +68,8 @@ export default function Chat () {
           />}
           {pendingInput && <ClarificationPanel
             key={pendingInput.clarification_id}
-            busy={loading}
+            busy={loading || cancellation === 'sending'}
+            cancelPending={Boolean(cancellation)}
             clarification={pendingInput}
             language={language}
             onCancel={() => { void handleCancelWaiting() }}
@@ -85,6 +89,11 @@ export default function Chat () {
 
           <ConfirmationPanel
             isConfirming={isConfirming}
+            cancelPending={Boolean(cancellation)}
+            cancelDisabled={cancellation === 'sending'}
+            cancelLabel={cancellation === 'checking' ? (language === 'zh' ? '重试取消' : 'Retry cancellation')
+              : (language === 'zh' ? '取消此任务' : 'Cancel this task')}
+            onCancel={waitId ? handleCancelWaiting : undefined}
             onConfirm={handleConfirmClicked}
             subQuestions={subQuestions}
             taskId={taskId}

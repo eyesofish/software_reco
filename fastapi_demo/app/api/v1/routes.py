@@ -399,7 +399,6 @@ async def stream_software_recommendation(request_data: RecommendationRequest):
 
             merged_result: dict[str, Any] = {}
             token_parts: list[str] = []
-            awaiting_emitted = False
             execution_meta: dict[str, Any] = {}
 
             async for stream_item in run_agent_stream_async(
@@ -450,8 +449,6 @@ async def stream_software_recommendation(request_data: RecommendationRequest):
                             continue
 
                         yield _sse(normalized_event_type, custom_event)
-                        if normalized_event_type == "awaiting_confirmation":
-                            awaiting_emitted = True
 
             interrupt_payload = _extract_interrupt_payload(merged_result)
             if interrupt_payload and interrupt_payload.get("type") == "awaiting_input":
@@ -461,20 +458,19 @@ async def stream_software_recommendation(request_data: RecommendationRequest):
                         "status": "awaiting_input",
                         "session_id": session_id,
                         "pending_input": interrupt_payload.get("pending_input"),
+                        "wait_id": execution_meta["wait_id"],
                     },
                 )
                 return
             if interrupt_payload and interrupt_payload.get("type") == "human_confirmation":
-                if not awaiting_emitted:
-                    pending_sub_questions = _normalize_pending_sub_questions(interrupt_payload.get("sub_questions", []))
-                    if pending_sub_questions:
-                        ack_message = _build_human_confirmation_ack(pending_sub_questions)
-                        await asyncio.to_thread(_append_session_message_once, session_id, "assistant", ack_message)
-                        async for frame in _iter_awaiting_confirmation_sse(
-                            session_id,
-                            pending_sub_questions,
-                        ):
-                            yield frame
+                pending_sub_questions = _normalize_pending_sub_questions(interrupt_payload.get("sub_questions", []))
+                if pending_sub_questions:
+                    ack_message = _build_human_confirmation_ack(pending_sub_questions)
+                    await asyncio.to_thread(_append_session_message_once, session_id, "assistant", ack_message)
+                    async for frame in _iter_awaiting_confirmation_sse(
+                        session_id, pending_sub_questions, wait_id=execution_meta["wait_id"]
+                    ):
+                        yield frame
                 # Stop stream on confirmation interrupt; do not emit final in this turn.
                 return
 

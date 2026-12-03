@@ -1,14 +1,18 @@
-"""Real MemorySaver pause/resume, with model and persistence boundaries stubbed."""
+"""Real LangGraph pause, resume and cancellation using memory or SQLite checkpoints."""
 
 import asyncio
+import json
+import sqlite3
+import threading
 import time
 from types import SimpleNamespace
 from typing import TypedDict
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
@@ -37,6 +41,8 @@ class Flow(TypedDict, total=False):
     human_confirmation_done: bool
     pending_sub_questions: list[str]
     execution_cancelled: bool
+    wait_id: str | None
+    cancelled_wait_id: str | None
     final_answer: str
     evidence_incomplete: bool
     mode: str
@@ -45,7 +51,7 @@ class Flow(TypedDict, total=False):
     dynamic_stop_reason: str
 
 
-def graph_with_pause(calls, *, first="input", second=None, incomplete=False):
+def graph_with_pause(calls, *, first="input", second=None, incomplete=False, saver=None):
     graph = StateGraph(Flow)
 
     def decide(state):
@@ -93,7 +99,13 @@ def graph_with_pause(calls, *, first="input", second=None, incomplete=False):
     graph.add_edge("pause", "next_pause")
     graph.add_edge("next_pause", "finish")
     graph.add_edge("finish", END)
-    return graph.compile(checkpointer=MemorySaver())
+    return graph.compile(checkpointer=saver if saver is not None else MemorySaver())
+
+
+@pytest.fixture
+def durable_saver(tmp_path):
+    with SqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as saver:
+        yield saver
 
 
 @pytest.fixture
@@ -207,15 +219,203 @@ async def test_resume_stream_stops_at_each_kind_of_nested_interrupt(monkeypatch,
     )
     frames = [frame async for frame in response.body_iterator]
     assert f"event: {terminal}" in frames[-1]
+    saved = graph.get_state({"configurable": {"thread_id": session}}).values["wait_id"]
+    assert saved and json.loads(frames[-1].splitlines()[1].removeprefix("data: "))["wait_id"] == saved
     assert not any("event: final" in frame for frame in frames)
     assert calls["finish"] == 0
     no_writes[1].assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_pending_input_guard_and_cancelled_stale_requests(monkeypatch, no_writes):
+async def test_cancel_after_lost_reply_replays_sqlite_receipt_on_reopen(monkeypatch, tmp_path):
     calls = {"decide": 0, "pause": 0, "finish": 0}
-    graph = graph_with_pause(calls)
+    session = "lost-cancel-response"
+    config = {"configurable": {"thread_id": session}}
+    request = CancelWaitingRequest(session_id=session, clarification_id="clarify-1", wait_id="clarify-1")
+    database = str(tmp_path / "checkpoints.sqlite")
+    with SqliteSaver.from_conn_string(database) as saver:
+        graph = graph_with_pause(calls, saver=saver)
+        monkeypatch.setattr(api, "_graph", lambda: graph)
+        await run_agent_async(graph, {"timeout_budget": 3}, config=config)
+        await api.cancel_waiting(request)  # The remote write succeeds; discard the HTTP response.
+    with SqliteSaver.from_conn_string(database) as saver:
+        graph = graph_with_pause(calls, saver=saver)
+        before = graph.get_state(config)
+        assert before.values["execution_cancelled"] is True
+        assert before.values["pending_input"] is None
+        receipt = await api.cancel_waiting(request)
+        assert receipt == {"status": "CANCELLED", "session_id": session, "wait_id": "clarify-1"}
+        assert graph.get_state(config).config == before.config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_confirmation_receipt_cannot_cancel_next_turn_with_same_questions(monkeypatch, tmp_path, stream):
+    from app.api.v1 import routes
+
+    calls = {"decide": 0, "pause": 0, "finish": 0}
+    session = "cancel-confirmation"
+    config = {"configurable": {"thread_id": session}}
+    database = str(tmp_path / "checkpoints.sqlite")
+    monkeypatch.setattr(routes, "_upsert_name_fact_from_query", Mock(return_value={}))
+    monkeypatch.setattr(routes, "_append_session_messages", Mock())
+    monkeypatch.setattr(routes, "_append_session_message_once", Mock())
+    monkeypatch.setattr(orchestration, "_append_session_message_once", Mock())
+    monkeypatch.setattr(routes, "_safe_build_memory_context", Mock(return_value=[]))
+    monkeypatch.setattr(routes, "_prepare_pinned_request", AsyncMock(return_value=("legacy", "q", "q", [], [])))
+
+    def install(graph):
+        monkeypatch.setattr(routes, "AGENT", graph)
+        monkeypatch.setattr(orchestration, "AGENT", graph)
+
+    async def start(graph, query):
+        request = RecommendationRequest(session_id=session, query=query, routing_prechecked=True)
+        if stream:
+            response = await routes.stream_software_recommendation(request)
+            frames = []
+            async for frame in response.body_iterator:
+                if frame.startswith("event: awaiting_confirmation"):
+                    wait_id = json.loads(frame.splitlines()[1].removeprefix("data: "))["wait_id"]
+                    assert wait_id == graph.get_state(config).values["wait_id"]
+                    frames.append(wait_id)
+            assert len(set(frames)) == 1
+            return frames[0]
+        response = await routes.get_software_recommendation(request)
+        assert response.awaiting_human_confirmation
+        assert response.wait_id and response.wait_id == graph.get_state(config).values["wait_id"]
+        return response.wait_id
+
+    with SqliteSaver.from_conn_string(database) as saver:
+        graph = graph_with_pause(calls, first="confirmation", saver=saver)
+        install(graph)
+        first = await start(graph, "first")
+        request = CancelWaitingRequest(session_id=session, wait_id=first)
+        await api.cancel_waiting(request)
+    with SqliteSaver.from_conn_string(database) as saver:
+        graph = graph_with_pause(calls, first="confirmation", saver=saver)
+        install(graph)
+        assert (await api.cancel_waiting(request))["wait_id"] == first
+        with pytest.raises(HTTPException) as late_confirmation:
+            await api.reserve_resume(session, kind="confirmation")
+        assert late_confirmation.value.status_code == 409
+        second = await start(graph, "second")
+        assert second != first
+        before = graph.get_state(config)
+        with pytest.raises(HTTPException) as old_cancel:
+            await api.cancel_waiting(request)
+        assert old_cancel.value.detail == {"code": "stale_wait"}
+        assert graph.get_state(config).config == before.config
+        assert before.values["wait_id"] == second
+        _, lease = await api.reserve_resume(session, kind="confirmation")
+        lease.release()
+
+
+@pytest.mark.asyncio
+async def test_recover_legacy_input_receipt_only_with_matching_parent(monkeypatch, durable_saver):
+    graph = graph_with_pause({"decide": 0, "pause": 0, "finish": 0}, saver=durable_saver)
+    session = "legacy-input"
+    config = {"configurable": {"thread_id": session}}
+    await run_agent_async(graph, {"timeout_budget": 3}, config=config)
+    monkeypatch.setattr(api, "_graph", lambda: graph)
+    graph.update_state(config, {"wait_id": None})
+    graph.update_state(config, {"execution_cancelled": True, "pending_input": None})
+    old = graph.get_state(config)
+    with pytest.raises(HTTPException) as mismatch:
+        await api.cancel_waiting(CancelWaitingRequest(session_id=session, clarification_id="another"))
+    assert mismatch.value.detail == {"code": "stale_wait"}
+    assert graph.get_state(config).config == old.config
+    receipt = await api.cancel_waiting(CancelWaitingRequest(session_id=session, clarification_id="clarify-1"))
+    assert receipt["wait_id"] == graph.get_state(config).values["cancelled_wait_id"] == "clarify-1"
+
+
+@pytest.mark.asyncio
+async def test_legacy_unidentified_confirmation_can_still_be_confirmed(monkeypatch, durable_saver):
+    graph = graph_with_pause({"decide": 0, "pause": 0, "finish": 0}, first="confirmation", saver=durable_saver)
+    session = "legacy-confirmation"
+    config = {"configurable": {"thread_id": session}}
+    await run_agent_async(graph, {"timeout_budget": 3}, config=config)
+    graph.update_state(config, {"wait_id": None})
+    monkeypatch.setattr(api, "_graph", lambda: graph)
+    before = graph.get_state(config)
+    for wait_id in (None, "unrelated"):
+        with pytest.raises(HTTPException) as rejected:
+            await api.cancel_waiting(CancelWaitingRequest(session_id=session, wait_id=wait_id))
+        assert rejected.value.detail == {"code": "stale_wait"}
+    assert graph.get_state(config).config == before.config
+    _, lease = await api.reserve_resume(session, kind="confirmation")
+    lease.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("memory_backend", ["MemorySaver", "in-memory SQLite"])
+async def test_memory_only_checkpoint_cannot_acknowledge_durable_cancellation(monkeypatch, memory_backend):
+    with SqliteSaver.from_conn_string(":memory:") as memory_sqlite:
+        saver = MemorySaver() if memory_backend == "MemorySaver" else memory_sqlite
+        graph = graph_with_pause({"decide": 0, "pause": 0, "finish": 0}, saver=saver)
+        config = {"configurable": {"thread_id": "no-durability"}}
+        await run_agent_async(graph, {"timeout_budget": 3}, config=config)
+        monkeypatch.setattr(api, "_graph", lambda: graph)
+        with pytest.raises(HTTPException) as unavailable:
+            await api.cancel_waiting(CancelWaitingRequest(session_id="no-durability", wait_id="clarify-1"))
+        assert unavailable.value.status_code == 503
+        assert graph.get_state(config).values["pending_input"]["clarification_id"] == "clarify-1"
+
+
+@pytest.mark.asyncio
+async def test_missing_or_unreadable_checkpoint_remains_retryable(monkeypatch, durable_saver):
+    graph = graph_with_pause({"decide": 0, "pause": 0, "finish": 0}, saver=durable_saver)
+    monkeypatch.setattr(api, "_graph", lambda: graph)
+    request = CancelWaitingRequest(session_id="unknown-session", wait_id="wait")
+    with pytest.raises(HTTPException) as missing:
+        await api.cancel_waiting(request)
+    assert missing.value.status_code == 503
+    assert missing.value.detail == "checkpoint_unavailable"
+    monkeypatch.setattr(graph, "get_state", Mock(side_effect=sqlite3.DatabaseError("unreadable checkpoint")))
+    with pytest.raises(HTTPException) as unreadable:
+        await api.cancel_waiting(request)
+    assert unreadable.value.status_code == 503
+    assert unreadable.value.detail == "checkpoint_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_disconnected_canceller_holds_session_until_checkpoint_write_finishes(monkeypatch, durable_saver):
+    graph = graph_with_pause({"decide": 0, "pause": 0, "finish": 0}, saver=durable_saver)
+    session = "disconnect-during-write"
+    config = {"configurable": {"thread_id": session}}
+    await run_agent_async(graph, {"timeout_budget": 3}, config=config)
+    monkeypatch.setattr(api, "_graph", lambda: graph)
+    entered, release = threading.Event(), threading.Event()
+    update = graph.update_state
+
+    def pause_after_write(*args):
+        result = update(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(graph, "update_state", pause_after_write)
+    request = CancelWaitingRequest(session_id=session, wait_id="clarify-1")
+    client = asyncio.create_task(api.cancel_waiting(request))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        client.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client
+        with pytest.raises(HTTPException) as busy:
+            await api.cancel_waiting(request)
+        assert busy.value.detail == {"code": "busy"}
+    finally:
+        release.set()
+    async with asyncio.timeout(5):
+        while api._RESUME_LOCKS[session].locked():
+            await asyncio.sleep(0.001)
+    assert (await api.cancel_waiting(request))["status"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_pending_input_guard_and_cancelled_stale_requests(monkeypatch, no_writes, durable_saver):
+    calls = {"decide": 0, "pause": 0, "finish": 0}
+    graph = graph_with_pause(calls, saver=durable_saver)
     session = "guard-pause"
     await run_agent_async(graph, {"timeout_budget": 3}, config={"configurable": {"thread_id": session}})
     monkeypatch.setattr(api, "_graph", lambda: graph)
@@ -322,6 +522,7 @@ async def test_old_confirmation_preserves_nested_task_input(monkeypatch, no_writ
     else:
         assert response.status == "awaiting_input"
         assert response.pending_input["clarification_id"] == "clarify-2"
+        assert response.wait_id == graph.get_state({"configurable": {"thread_id": session}}).values["wait_id"]
     assert calls["decide"] == 1
     assert calls["finish"] == 0
     no_writes[1].assert_not_called()

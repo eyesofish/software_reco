@@ -71,6 +71,12 @@ function resolveConfirmStreamUrlByTask (
   return `${resolveApiBase(modelUrl)}/api/v1/recommend/confirm/stream?taskId=${encodedTaskId}&action=${encodedAction}`
 }
 
+export class HttpRequestError extends Error {
+  constructor (readonly status : number, body : string, readonly code ?: string) {
+    super(`HTTP ${status}: ${body}`)
+  }
+}
+
 async function requestJson<T> (
   url : string,
   init : RequestInit = {}
@@ -86,7 +92,9 @@ async function requestJson<T> (
   if (!response.ok) {
     const rawBody = await response.text()
     const bodyPreview = rawBody.slice(0, 300)
-    throw new Error(`HTTP ${response.status}: ${bodyPreview}`)
+    let code : string|undefined
+    try { code = JSON.parse(rawBody)?.code } catch { /* Gateways may send plain text. */ }
+    throw new HttpRequestError(response.status, bodyPreview, code)
   }
 
   return await response.json() as T
@@ -255,6 +263,7 @@ function normalizeStreamEvent (
   if (type === 'awaiting_input') {
     return {
       type, task_id: taskId, conversation_id: conversationId, session_id: sessionId,
+      wait_id: asTrimmedText(payload.wait_id), cancel_pending: payload.cancel_pending === true,
       pending_input: normalizeClarification(payload.pending_input ?? payload.clarification ?? payload, 'execution')
     }
   }
@@ -304,6 +313,7 @@ function normalizeStreamEvent (
   if (type === 'awaiting_confirmation') {
     return {
       type,
+      wait_id: asTrimmedText(payload.wait_id), cancel_pending: payload.cancel_pending === true,
       task_id: taskId,
       conversation_id: conversationId,
       session_id: sessionId,
@@ -477,9 +487,8 @@ export async function streamChatRequester (
   }, signal, requestId)
   if (!runningReplay) return
 
-  const url = `${resolveApiBase(modelUrl)}/api/v1/tasks/${encodeURIComponent(runningReplay)}`
   while (true) {
-    const task = await requestJson<RecommendTaskStateResponse>(url, { signal })
+    const task = await getTaskRequester(modelUrl, runningReplay, signal)
     const event = settledTaskEvent(task)
     if (event) {
       onEvent(event)
@@ -494,9 +503,9 @@ function settledTaskEvent (task : RecommendTaskStateResponse) : ChatStreamEvent|
   switch (task.status) {
     case 'GENERATING': case 'CONFIRMED': return undefined
     case 'PENDING_INPUT':
-      return { ...ids, type: 'awaiting_input', pending_input: normalizeClarification(task.pending_input ?? task.pendingInput, 'execution') }
+      return { ...ids, type: 'awaiting_input', wait_id: task.wait_id, cancel_pending: task.cancel_pending, pending_input: normalizeClarification(task.pending_input ?? task.pendingInput, 'execution') }
     case 'PENDING_CONFIRM':
-      return { ...ids, type: 'awaiting_confirmation', sub_questions: normalizeStringArray(task.sub_questions ?? task.subQuestions) }
+      return { ...ids, type: 'awaiting_confirmation', wait_id: task.wait_id, cancel_pending: task.cancel_pending, sub_questions: normalizeStringArray(task.sub_questions ?? task.subQuestions) }
     case 'DONE': case 'INCOMPLETE':
       return normalizeStreamEvent({ ...task.result_metadata, ...ids, type: 'final', status: task.status === 'DONE' ? 'success' : 'incomplete',
         final_answer: task.final_result ?? task.finalResult ?? '' }, 'final')
@@ -563,10 +572,30 @@ export async function streamClarifyRequester (
   return await streamSseRequester(`${resolveApiBase(modelUrl)}/api/v1/recommend/clarify/stream`, payload, onEvent, signal)
 }
 
-export async function cancelWaitingTaskRequester (modelUrl : string, taskId : string) : Promise<RecommendTaskStateResponse> {
-  return await requestJson<RecommendTaskStateResponse>(
+async function requestTaskState (url : string, init : RequestInit) {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (init.signal?.aborted) abort()
+  else init.signal?.addEventListener('abort', abort, { once: true })
+  // A hung browser-to-Spring request must eventually yield to the next status read.
+  const timeout = setTimeout(abort, 10_000)
+  try {
+    return await requestJson<RecommendTaskStateResponse>(url, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timeout)
+    init.signal?.removeEventListener('abort', abort)
+    controller.abort()
+  }
+}
+
+export function getTaskRequester (modelUrl : string, taskId : string, signal ?: AbortSignal) {
+  return requestTaskState(`${resolveApiBase(modelUrl)}/api/v1/tasks/${encodeURIComponent(taskId)}`, { signal })
+}
+
+export async function cancelWaitingTaskRequester (modelUrl : string, taskId : string, waitId : string) : Promise<RecommendTaskStateResponse> {
+  return await requestTaskState(
     `${resolveApiBase(modelUrl)}/api/v1/recommend/tasks/${encodeURIComponent(taskId)}/cancel`,
-    { method: 'POST' }
+    { method: 'POST', body: JSON.stringify({ wait_id: waitId }) }
   )
 }
 

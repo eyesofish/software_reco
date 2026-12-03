@@ -111,6 +111,8 @@ export type BackendTaskStatus =
   | string
 
 export interface RecommendTaskStateResponse {
+  wait_id ?: string,
+  cancel_pending ?: boolean,
   task_id ?: string,
   taskId ?: string,
   conversation_id ?: string,
@@ -211,6 +213,8 @@ export interface ChatStreamStateEvent extends ChatStreamBaseEvent {
 
 export interface ChatStreamAwaitingConfirmationEvent extends ChatStreamBaseEvent {
   type : 'awaiting_confirmation',
+  wait_id ?: string,
+  cancel_pending ?: boolean,
   sub_questions : string[]
 }
 
@@ -237,6 +241,8 @@ export interface ChatStreamRoutingClarificationEvent extends ChatStreamBaseEvent
 
 export interface ChatStreamAwaitingInputEvent extends ChatStreamBaseEvent {
   type : 'awaiting_input',
+  wait_id ?: string,
+  cancel_pending ?: boolean,
   pending_input : Clarification
 }
 

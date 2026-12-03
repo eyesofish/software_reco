@@ -3,6 +3,7 @@ package com.example.demo.client;
 import com.example.demo.dto.RecommendRequest;
 import com.example.demo.dto.RecommendResponse;
 import com.example.demo.util.MultimodalSupport;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,6 +43,7 @@ public class FastApiClient {
     private final String confirmStreamUrl;
     private final String sessionStateUrl;
     private final java.time.Duration sessionSyncTimeout;
+    private final java.time.Duration cancelTimeout;
     private final String baseUrl;
     private final java.util.concurrent.ThreadPoolExecutor shadowExecutor = new java.util.concurrent.ThreadPoolExecutor(
             1, 1, 0L, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(32),
@@ -58,7 +60,9 @@ public class FastApiClient {
             @Value("${app.fastapi.confirm-path:/api/v1/recommend/confirm}") String confirmPath,
             @Value("${app.fastapi.confirm-stream-path:/api/v1/recommend/confirm/stream}") String confirmStreamPath,
             @Value("${app.fastapi.session-state-path:/api/v1/session-state}") String sessionStatePath,
-            @Value("${app.fastapi.session-sync-timeout:3s}") java.time.Duration sessionSyncTimeout) {
+            @Value("${app.fastapi.session-sync-timeout:3s}") java.time.Duration sessionSyncTimeout,
+            @Value("${app.cancel.http-timeout-ms:4000}") long cancelTimeoutMs) {
+        this.cancelTimeout = java.time.Duration.ofMillis(Math.max(1, cancelTimeoutMs));
         this.baseUrl = baseUrl;
         this.restTemplate = restTemplate;
         this.webClient = webClient;
@@ -116,11 +120,25 @@ public class FastApiClient {
                 }).subscribe(onEvent, onError, onComplete);
     }
 
-    public void cancelWaiting(String sessionId, String clarificationId) {
+    public enum CancelReply { ACKNOWLEDGED, RETRY, STALE }
+
+    public CancelReply cancelWaiting(String sessionId, String waitId, String clarificationId) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("session_id", sessionId);
+        payload.put("wait_id", waitId);
         if (clarificationId != null) payload.put("clarification_id", clarificationId);
-        restTemplate.postForEntity(baseUrl + "/api/v1/recommend/cancel", payload, Map.class);
+        return webClient.post().uri(baseUrl + "/api/v1/recommend/cancel")
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(payload)
+                .exchangeToMono(response -> response.bodyToMono(JsonNode.class)
+                        .map(body -> {
+                            if (response.statusCode().is2xxSuccessful() && "CANCELLED".equals(body.path("status").asText())
+                                    && sessionId.equals(body.path("session_id").asText())
+                                    && waitId.equals(body.path("wait_id").asText())) return CancelReply.ACKNOWLEDGED;
+                            if (response.statusCode().value() == 409
+                                    && "stale_wait".equals(body.path("detail").path("code").asText())) return CancelReply.STALE;
+                            return CancelReply.RETRY;
+                        }).defaultIfEmpty(CancelReply.RETRY))
+                .block(cancelTimeout);
     }
 
     public RecommendResponse recommend(RecommendRequest request) {

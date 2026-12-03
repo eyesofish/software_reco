@@ -3,6 +3,7 @@ package com.example.demo.controller;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import com.example.demo.auth.BusinessAccess;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.example.demo.routing.RoutingPreflight;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -10,6 +11,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import com.example.demo.client.FastApiClient;
 import com.example.demo.conversation.service.RecommendTaskStateService;
+import com.example.demo.conversation.service.TaskCancellationService;
 import com.example.demo.dto.ConversationCreateRequest;
 import com.example.demo.dto.ConversationCreateResponse;
 import com.example.demo.dto.ImageAttachment;
@@ -21,6 +23,7 @@ import com.example.demo.util.MultimodalSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -50,6 +53,7 @@ public class RecommendTaskController {
     private static final Logger logger = LoggerFactory.getLogger(RecommendTaskController.class);
 
     private final RecommendTaskStateService recommendTaskStateService;
+    private final TaskCancellationService cancellations;
     private final FastApiClient fastApiClient;
     private final BusinessAccess access;
     private final RoutingPreflight routing;
@@ -58,11 +62,13 @@ public class RecommendTaskController {
             RecommendTaskStateService recommendTaskStateService,
             FastApiClient fastApiClient,
             BusinessAccess access,
+            TaskCancellationService cancellations,
             RoutingPreflight routing
     ) {
         this.recommendTaskStateService = recommendTaskStateService;
         this.fastApiClient = fastApiClient;
         this.access = access;
+        this.cancellations = cancellations;
         this.routing = routing;
     }
 
@@ -380,10 +386,19 @@ public class RecommendTaskController {
     }
 
     @PostMapping("/recommend/tasks/{taskId}/cancel")
-    public RecommendTaskStateResponse cancelWaiting(@PathVariable String taskId, @AuthenticationPrincipal Jwt jwt) {
-        access.task(jwt.getSubject(), taskId);
-        return recommendTaskStateService.cancelWaitingTask(taskId);
+    public ResponseEntity<?> cancelWaiting(@PathVariable String taskId, @AuthenticationPrincipal Jwt jwt,
+                                           @RequestBody(required = false) CancelRequest request) {
+        var result = cancellations.cancel(jwt.getSubject(), taskId, request == null ? null : request.waitId());
+        var state = result.task();
+        if (result.conflict() != null)
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("code", "stale_wait", "message", result.conflict()));
+        if (state.isCancelPending())
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "2")
+                    .body(Map.of("code", "cancel_pending", "task_id", taskId, "wait_id", state.getWaitId(), "cancel_pending", true));
+        return ResponseEntity.ok(state);
     }
+
+    public record CancelRequest(@JsonProperty("wait_id") String waitId) {}
 
     private String requireText(Map<String, Object> request, String key) {
         String value = request == null ? null : asText(request.get(key));
@@ -447,6 +462,8 @@ public class RecommendTaskController {
         normalized.put("task_id", taskId);
         normalized.put("conversation_id", resolvedConversationId);
         normalized.put("session_id", resolvedSessionId);
+        if ("awaiting_confirmation".equals(eventType) && source.get("wait_id") != null)
+            normalized.put("wait_id", source.get("wait_id"));
 
         switch (eventType) {
             case "meta" -> normalized.put(
